@@ -1,0 +1,890 @@
+import { dbClient } from '../db/dbClient.js';
+import { generateUUID } from '../db/uuid.js';
+import {
+  validateDailyStayAllocation,
+  validateMonthlyCheckIn
+} from '../domain/availability.js';
+import {
+  buildDailyStayFormula,
+  computeInvoiceAmounts,
+  computePromoDiscount,
+  resolveInvoiceStatus,
+  validatePromoForInvoice
+} from '../domain/billing.js';
+import { diffDaysExclusive, todayISO } from '../domain/formatters.js';
+import { previewCheckInMonthlyBill, previewMidCycleVacateBill } from '../domain/prorata.js';
+
+/**
+ * Inserts a new tenant or updates an existing tenant record in SQLite.
+ * @param {object} params
+ * @param {string|null} [params.existingTenantId]
+ * @param {object} params.tenantData
+ * @param {'ADMIN'|'STAFF'} params.role
+ * @returns {Promise<object>}
+ */
+export async function createOrUpdateTenant({ existingTenantId, tenantData, role }) {
+  if (existingTenantId) {
+    const [updated] = await dbClient.mutate(
+      { table: 'tenants', action: 'UPDATE', id: existingTenantId, patch: tenantData },
+      role
+    );
+    return updated;
+  }
+
+  const [created] = await dbClient.mutate(
+    { table: 'tenants', action: 'INSERT', record: { id: generateUUID(), ...tenantData } },
+    role
+  );
+  return created;
+}
+
+/**
+ * Allocates a Monthly Tenant to a free bed with transparent pro-rata billing,
+ * optional security deposit, optional initial payment, and Admin-only promo/override support.
+ * @param {object} params
+ * @returns {Promise<{stayId: string, invoiceId: string, tenantId: string}>}
+ */
+export async function allocateMonthlyTenant({
+  role,
+  unit,
+  bed,
+  tenantId = null,
+  tenantData,
+  checkInDate,
+  billingCycleDay,
+  monthlyRent,
+  securityDepositExpected = 0,
+  securityDepositPaidNow = 0,
+  rentPaidNow = 0,
+  paymentMode = 'UPI',
+  transactionRef = '',
+  divisorMode = 'STANDARD_30',
+  promo = null,
+  overriddenProRataAmount = null,
+  overrideReason = '',
+  addonsAmount = 0,
+  addonsDescription = '',
+  bookingId = null,
+  notes = '',
+  activeStay = null,
+  reservedBookings = []
+}) {
+  const check = validateMonthlyCheckIn({
+    activeStay,
+    reservedBookings,
+    convertingBookingId: bookingId
+  });
+  if (!check.allowed) {
+    throw new Error(check.reason);
+  }
+
+  if (promo && role !== 'ADMIN') {
+    throw new Error('RBAC Denied: Only Super Admin can apply promo codes.');
+  }
+  if (overriddenProRataAmount !== null && overriddenProRataAmount !== '' && role !== 'ADMIN') {
+    throw new Error('RBAC Denied: Only Super Admin can override pro-rata rent.');
+  }
+
+  const finalTenant = await createOrUpdateTenant({
+    existingTenantId: tenantId,
+    tenantData,
+    role
+  });
+
+  const preview = previewCheckInMonthlyBill({
+    checkInDate,
+    billingCycleDay,
+    monthlyRent,
+    divisorMode
+  });
+
+  const isOverridden =
+    role === 'ADMIN' &&
+    overriddenProRataAmount !== null &&
+    overriddenProRataAmount !== '' &&
+    !Number.isNaN(Number(overriddenProRataAmount));
+
+  const baseAmount = isOverridden ? Math.round(Number(overriddenProRataAmount)) : preview.amount;
+  const formulaText = isOverridden
+    ? `${preview.formulaBreakdown} [Admin Override: ₹${baseAmount}${
+        overrideReason ? ` — ${overrideReason}` : ''
+      }]`
+    : preview.formulaBreakdown;
+
+  let discountAmount = 0;
+  let appliedPromo = null;
+  if (promo && role === 'ADMIN') {
+    const promoCheck = validatePromoForInvoice({
+      promo,
+      invoiceType: preview.invoiceType,
+      today: checkInDate
+    });
+    if (!promoCheck.valid) {
+      throw new Error(promoCheck.reason);
+    }
+    discountAmount = computePromoDiscount(baseAmount, promo);
+    appliedPromo = promo;
+  }
+
+  const paidRent = Math.max(0, Number(rentPaidNow || 0));
+  const { netPayable } = computeInvoiceAmounts({
+    baseAmount,
+    addonsAmount,
+    discountAmount,
+    amountPaid: paidRent
+  });
+  const invoiceStatus = resolveInvoiceStatus({
+    netPayable,
+    amountPaid: paidRent,
+    dueDate: preview.dueDate
+  });
+
+  const stayId = generateUUID();
+  const invoiceId = generateUUID();
+  const depositId = generateUUID();
+
+  const mutations = [
+    {
+      table: 'stays',
+      action: 'INSERT',
+      record: {
+        id: stayId,
+        tenant_id: finalTenant.id,
+        booking_id: bookingId,
+        building_id: unit.building_id,
+        floor_id: unit.floor_id,
+        unit_id: unit.id,
+        bed_id: bed.id,
+        stay_type: 'MONTHLY',
+        status: 'ACTIVE',
+        check_in_date: checkInDate,
+        expected_checkout_date: null,
+        actual_checkout_date: null,
+        billing_cycle_day: Number(billingCycleDay),
+        prorata_divisor_mode: divisorMode || 'STANDARD_30',
+        monthly_rent: Number(monthlyRent),
+        daily_rate: 0,
+        number_of_days: 0,
+        security_deposit_expected: Number(securityDepositExpected || 0),
+        notes
+      }
+    },
+    {
+      table: 'invoices',
+      action: 'INSERT',
+      record: {
+        id: invoiceId,
+        stay_id: stayId,
+        tenant_id: finalTenant.id,
+        unit_id: unit.id,
+        bed_id: bed.id,
+        invoice_type: preview.invoiceType,
+        period_start: preview.periodStart,
+        period_end: preview.periodEnd,
+        due_date: preview.dueDate,
+        total_days: preview.totalDays,
+        base_monthly_rent: Number(monthlyRent),
+        daily_rate_used: preview.dailyRateUsed,
+        divisor_mode: preview.divisorMode,
+        divisor_days: preview.divisorDays,
+        base_amount: baseAmount,
+        addons_amount: Number(addonsAmount || 0),
+        addons_description: addonsDescription || '',
+        promo_id: appliedPromo ? appliedPromo.id : null,
+        promo_code: appliedPromo ? appliedPromo.code : null,
+        discount_amount: discountAmount,
+        net_payable: netPayable,
+        amount_paid: paidRent,
+        status: invoiceStatus,
+        formula_breakdown: formulaText,
+        is_prorata_overridden: isOverridden ? 1 : 0,
+        override_reason: isOverridden ? overrideReason : ''
+      }
+    }
+  ];
+
+  if (appliedPromo) {
+    mutations.push({
+      table: 'promos',
+      action: 'UPDATE',
+      id: appliedPromo.id,
+      patch: { times_used: Number(appliedPromo.times_used || 0) + 1 }
+    });
+  }
+
+  const depExpected = Math.max(0, Number(securityDepositExpected || 0));
+  const depPaid = Math.max(0, Number(securityDepositPaidNow || 0));
+  if (depExpected > 0 || depPaid > 0) {
+    mutations.push({
+      table: 'deposits',
+      action: 'INSERT',
+      record: {
+        id: depositId,
+        stay_id: stayId,
+        tenant_id: finalTenant.id,
+        deposit_type: 'SECURITY_DEPOSIT',
+        expected_amount: depExpected,
+        paid_amount: depPaid,
+        deduction_amount: 0,
+        deduction_reason: '',
+        refunded_amount: 0,
+        refund_status: 'HELD',
+        refund_approved_by_admin: 0,
+        refund_date: null,
+        refund_mode: '',
+        refund_reference: '',
+        notes: ''
+      }
+    });
+  }
+
+  if (paidRent > 0) {
+    mutations.push({
+      table: 'payments',
+      action: 'INSERT',
+      record: {
+        id: generateUUID(),
+        tenant_id: finalTenant.id,
+        stay_id: stayId,
+        invoice_id: invoiceId,
+        deposit_id: null,
+        booking_id: bookingId,
+        payment_category: 'RENT',
+        amount: paidRent,
+        payment_mode: paymentMode,
+        transaction_ref: transactionRef,
+        payment_date: todayISO(),
+        recorded_by_role: role,
+        notes: 'Initial rent payment at check-in'
+      }
+    });
+  }
+
+  if (depPaid > 0) {
+    mutations.push({
+      table: 'payments',
+      action: 'INSERT',
+      record: {
+        id: generateUUID(),
+        tenant_id: finalTenant.id,
+        stay_id: stayId,
+        invoice_id: null,
+        deposit_id: depositId,
+        booking_id: bookingId,
+        payment_category: 'DEPOSIT',
+        amount: depPaid,
+        payment_mode: paymentMode,
+        transaction_ref: transactionRef,
+        payment_date: todayISO(),
+        recorded_by_role: role,
+        notes: 'Security deposit collected at check-in'
+      }
+    });
+  }
+
+  if (bookingId) {
+    mutations.push({
+      table: 'bookings',
+      action: 'UPDATE',
+      id: bookingId,
+      patch: { status: 'CONVERTED', converted_stay_id: stayId }
+    });
+  }
+
+  await dbClient.mutate(mutations, role);
+  return { stayId, invoiceId, tenantId: finalTenant.id };
+}
+
+/**
+ * Allocates a Daily / Short-Stay Guest to a currently free bed, enforcing
+ * Admin-configured daily rate bounds for Staff and Advance Booking clash prevention.
+ * @param {object} params
+ * @returns {Promise<{stayId: string, invoiceId: string, tenantId: string}>}
+ */
+export async function allocateDailyStay({
+  role,
+  unit,
+  bed,
+  tenantId = null,
+  tenantData,
+  checkInDate,
+  expectedCheckoutDate,
+  dailyRate,
+  dailyRateMin = 300,
+  dailyRateMax = 500,
+  keyDepositExpected = 0,
+  keyDepositPaidNow = 0,
+  rentPaidNow = 0,
+  paymentMode = 'UPI',
+  transactionRef = '',
+  bookingId = null,
+  notes = '',
+  activeStay = null,
+  reservedBookings = []
+}) {
+  const rate = Number(dailyRate);
+  if (role !== 'ADMIN' && (rate < dailyRateMin || rate > dailyRateMax)) {
+    throw new Error(
+      `Daily rate ₹${rate} must be within Admin-configured range (₹${dailyRateMin}–₹${dailyRateMax}).`
+    );
+  }
+
+  const check = validateDailyStayAllocation({
+    checkInDate,
+    checkOutDate: expectedCheckoutDate,
+    activeStay,
+    reservedBookings: reservedBookings.filter((b) => b.id !== bookingId)
+  });
+  if (!check.allowed) {
+    throw new Error(check.reason);
+  }
+
+  const numberOfDays = diffDaysExclusive(checkInDate, expectedCheckoutDate);
+  if (numberOfDays < 1) {
+    throw new Error('Daily stay must be at least 1 day.');
+  }
+
+  const finalTenant = await createOrUpdateTenant({
+    existingTenantId: tenantId,
+    tenantData,
+    role
+  });
+
+  const totalAmount = Math.round(numberOfDays * rate);
+  const formula = buildDailyStayFormula({
+    checkInDate,
+    checkOutDate: expectedCheckoutDate,
+    numberOfDays,
+    dailyRate: rate
+  });
+
+  const paidRent = Math.max(0, Number(rentPaidNow || 0));
+  const status = resolveInvoiceStatus({
+    netPayable: totalAmount,
+    amountPaid: paidRent,
+    dueDate: checkInDate
+  });
+
+  const stayId = generateUUID();
+  const invoiceId = generateUUID();
+  const depositId = generateUUID();
+
+  const mutations = [
+    {
+      table: 'stays',
+      action: 'INSERT',
+      record: {
+        id: stayId,
+        tenant_id: finalTenant.id,
+        booking_id: bookingId,
+        building_id: unit.building_id,
+        floor_id: unit.floor_id,
+        unit_id: unit.id,
+        bed_id: bed.id,
+        stay_type: 'DAILY',
+        status: 'ACTIVE',
+        check_in_date: checkInDate,
+        expected_checkout_date: expectedCheckoutDate,
+        actual_checkout_date: null,
+        billing_cycle_day: 0,
+        prorata_divisor_mode: 'STANDARD_30',
+        monthly_rent: 0,
+        daily_rate: rate,
+        number_of_days: numberOfDays,
+        security_deposit_expected: Number(keyDepositExpected || 0),
+        notes
+      }
+    },
+    {
+      table: 'invoices',
+      action: 'INSERT',
+      record: {
+        id: invoiceId,
+        stay_id: stayId,
+        tenant_id: finalTenant.id,
+        unit_id: unit.id,
+        bed_id: bed.id,
+        invoice_type: 'DAILY_STAY',
+        period_start: checkInDate,
+        period_end: expectedCheckoutDate,
+        due_date: checkInDate,
+        total_days: numberOfDays,
+        base_monthly_rent: 0,
+        daily_rate_used: rate,
+        divisor_mode: 'DAILY',
+        divisor_days: 1,
+        base_amount: totalAmount,
+        addons_amount: 0,
+        addons_description: '',
+        promo_id: null,
+        promo_code: null,
+        discount_amount: 0,
+        net_payable: totalAmount,
+        amount_paid: paidRent,
+        status,
+        formula_breakdown: formula,
+        is_prorata_overridden: 0,
+        override_reason: ''
+      }
+    }
+  ];
+
+  const depExpected = Math.max(0, Number(keyDepositExpected || 0));
+  const depPaid = Math.max(0, Number(keyDepositPaidNow || 0));
+  if (depExpected > 0 || depPaid > 0) {
+    mutations.push({
+      table: 'deposits',
+      action: 'INSERT',
+      record: {
+        id: depositId,
+        stay_id: stayId,
+        tenant_id: finalTenant.id,
+        deposit_type: 'DAILY_KEY_DEPOSIT',
+        expected_amount: depExpected,
+        paid_amount: depPaid,
+        deduction_amount: 0,
+        deduction_reason: '',
+        refunded_amount: 0,
+        refund_status: 'HELD',
+        refund_approved_by_admin: 0,
+        refund_date: null,
+        refund_mode: '',
+        refund_reference: '',
+        notes: 'Key / Linen refundable deposit'
+      }
+    });
+  }
+
+  if (paidRent > 0) {
+    mutations.push({
+      table: 'payments',
+      action: 'INSERT',
+      record: {
+        id: generateUUID(),
+        tenant_id: finalTenant.id,
+        stay_id: stayId,
+        invoice_id: invoiceId,
+        deposit_id: null,
+        booking_id: bookingId,
+        payment_category: 'DAILY_STAY',
+        amount: paidRent,
+        payment_mode: paymentMode,
+        transaction_ref: transactionRef,
+        payment_date: todayISO(),
+        recorded_by_role: role,
+        notes: 'Daily stay payment at check-in'
+      }
+    });
+  }
+
+  if (depPaid > 0) {
+    mutations.push({
+      table: 'payments',
+      action: 'INSERT',
+      record: {
+        id: generateUUID(),
+        tenant_id: finalTenant.id,
+        stay_id: stayId,
+        invoice_id: null,
+        deposit_id: depositId,
+        booking_id: bookingId,
+        payment_category: 'DEPOSIT',
+        amount: depPaid,
+        payment_mode: paymentMode,
+        transaction_ref: transactionRef,
+        payment_date: todayISO(),
+        recorded_by_role: role,
+        notes: 'Key/Linen deposit at daily check-in'
+      }
+    });
+  }
+
+  if (bookingId) {
+    mutations.push({
+      table: 'bookings',
+      action: 'UPDATE',
+      id: bookingId,
+      patch: { status: 'CONVERTED', converted_stay_id: stayId }
+    });
+  }
+
+  await dbClient.mutate(mutations, role);
+  return { stayId, invoiceId, tenantId: finalTenant.id };
+}
+
+/**
+ * Extends an active Daily Stay's checkout date after verifying no clash with Advance Bookings.
+ * @param {object} params
+ * @returns {Promise<void>}
+ */
+export async function extendDailyStay({
+  role,
+  stay,
+  dailyInvoice,
+  newCheckoutDate,
+  reservedBookings = []
+}) {
+  if (!stay || stay.stay_type !== 'DAILY' || stay.status !== 'ACTIVE') {
+    throw new Error('Only active Daily Stays can be extended.');
+  }
+
+  const check = validateDailyStayAllocation({
+    checkInDate: stay.check_in_date,
+    checkOutDate: newCheckoutDate,
+    activeStay: null,
+    reservedBookings
+  });
+  if (!check.allowed) {
+    throw new Error(check.reason);
+  }
+
+  const totalDays = diffDaysExclusive(stay.check_in_date, newCheckoutDate);
+  if (totalDays <= Number(stay.number_of_days)) {
+    throw new Error('New checkout date must be later than current checkout date.');
+  }
+
+  const baseAmount = Math.round(totalDays * Number(stay.daily_rate));
+  const formula = buildDailyStayFormula({
+    checkInDate: stay.check_in_date,
+    checkOutDate: newCheckoutDate,
+    numberOfDays: totalDays,
+    dailyRate: stay.daily_rate
+  });
+
+  const mutations = [
+    {
+      table: 'stays',
+      action: 'UPDATE',
+      id: stay.id,
+      patch: { expected_checkout_date: newCheckoutDate, number_of_days: totalDays }
+    }
+  ];
+
+  if (dailyInvoice) {
+    const { netPayable } = computeInvoiceAmounts({
+      baseAmount,
+      addonsAmount: dailyInvoice.addons_amount,
+      discountAmount: dailyInvoice.discount_amount,
+      amountPaid: dailyInvoice.amount_paid
+    });
+    const status = resolveInvoiceStatus({
+      netPayable,
+      amountPaid: dailyInvoice.amount_paid,
+      dueDate: dailyInvoice.due_date
+    });
+    mutations.push({
+      table: 'invoices',
+      action: 'UPDATE',
+      id: dailyInvoice.id,
+      patch: {
+        period_end: newCheckoutDate,
+        total_days: totalDays,
+        base_amount: baseAmount,
+        net_payable: netPayable,
+        status,
+        formula_breakdown: formula
+      }
+    });
+  }
+
+  await dbClient.mutate(mutations, role);
+}
+
+/**
+ * Marks an active Daily Stay as vacated/checked-out.
+ * @param {object} params
+ * @returns {Promise<void>}
+ */
+export async function checkoutDailyStay({ role, stay, checkoutDate = todayISO() }) {
+  await dbClient.mutate(
+    [
+      {
+        table: 'stays',
+        action: 'UPDATE',
+        id: stay.id,
+        patch: { status: 'VACATED', actual_checkout_date: checkoutDate }
+      }
+    ],
+    role
+  );
+}
+
+/**
+ * Seamlessly transitions an active Daily Stay guest into a Monthly Tenant on the same bed,
+ * generating the initial Pro-Rata / Full Cycle invoice and optional Security Deposit record.
+ * @param {object} params
+ * @returns {Promise<{newStayId: string, invoiceId: string}>}
+ */
+export async function convertDailyGuestToMonthly({
+  role,
+  dailyStay,
+  unit,
+  bed,
+  conversionDate,
+  billingCycleDay,
+  monthlyRent,
+  securityDepositExpected = 0,
+  divisorMode = 'STANDARD_30',
+  reservedBookings = []
+}) {
+  const check = validateMonthlyCheckIn({ activeStay: null, reservedBookings });
+  if (!check.allowed) {
+    throw new Error(check.reason);
+  }
+
+  const preview = previewCheckInMonthlyBill({
+    checkInDate: conversionDate,
+    billingCycleDay,
+    monthlyRent,
+    divisorMode
+  });
+
+  const newStayId = generateUUID();
+  const invoiceId = generateUUID();
+
+  const mutations = [
+    {
+      table: 'stays',
+      action: 'UPDATE',
+      id: dailyStay.id,
+      patch: { status: 'CONVERTED', actual_checkout_date: conversionDate }
+    },
+    {
+      table: 'stays',
+      action: 'INSERT',
+      record: {
+        id: newStayId,
+        tenant_id: dailyStay.tenant_id,
+        booking_id: null,
+        building_id: unit.building_id,
+        floor_id: unit.floor_id,
+        unit_id: unit.id,
+        bed_id: bed.id,
+        stay_type: 'MONTHLY',
+        status: 'ACTIVE',
+        check_in_date: conversionDate,
+        expected_checkout_date: null,
+        actual_checkout_date: null,
+        billing_cycle_day: Number(billingCycleDay),
+        prorata_divisor_mode: divisorMode || 'STANDARD_30',
+        monthly_rent: Number(monthlyRent),
+        daily_rate: 0,
+        number_of_days: 0,
+        security_deposit_expected: Number(securityDepositExpected || 0),
+        notes: `Converted from Daily Stay (${dailyStay.check_in_date})`
+      }
+    },
+    {
+      table: 'invoices',
+      action: 'INSERT',
+      record: {
+        id: invoiceId,
+        stay_id: newStayId,
+        tenant_id: dailyStay.tenant_id,
+        unit_id: unit.id,
+        bed_id: bed.id,
+        invoice_type: preview.invoiceType,
+        period_start: preview.periodStart,
+        period_end: preview.periodEnd,
+        due_date: preview.dueDate,
+        total_days: preview.totalDays,
+        base_monthly_rent: Number(monthlyRent),
+        daily_rate_used: preview.dailyRateUsed,
+        divisor_mode: preview.divisorMode,
+        divisor_days: preview.divisorDays,
+        base_amount: preview.amount,
+        addons_amount: 0,
+        addons_description: '',
+        promo_id: null,
+        promo_code: null,
+        discount_amount: 0,
+        net_payable: preview.amount,
+        amount_paid: 0,
+        status: resolveInvoiceStatus({
+          netPayable: preview.amount,
+          amountPaid: 0,
+          dueDate: preview.dueDate
+        }),
+        formula_breakdown: preview.formulaBreakdown,
+        is_prorata_overridden: 0,
+        override_reason: ''
+      }
+    }
+  ];
+
+  if (Number(securityDepositExpected) > 0) {
+    mutations.push({
+      table: 'deposits',
+      action: 'INSERT',
+      record: {
+        id: generateUUID(),
+        stay_id: newStayId,
+        tenant_id: dailyStay.tenant_id,
+        deposit_type: 'SECURITY_DEPOSIT',
+        expected_amount: Number(securityDepositExpected),
+        paid_amount: 0,
+        deduction_amount: 0,
+        deduction_reason: '',
+        refunded_amount: 0,
+        refund_status: 'HELD',
+        refund_approved_by_admin: 0,
+        refund_date: null,
+        refund_mode: '',
+        refund_reference: '',
+        notes: 'Security deposit on conversion from Daily Stay'
+      }
+    });
+  }
+
+  await dbClient.mutate(mutations, role);
+  return { newStayId, invoiceId };
+}
+
+/**
+ * Vacates an active Monthly Stay, optionally applying a mid-cycle pro-rata move-out
+ * adjustment to the current invoice and queuing the Security Deposit for refund.
+ * @param {object} params
+ * @returns {Promise<void>}
+ */
+export async function vacateMonthlyStay({
+  role,
+  stay,
+  vacateDate,
+  latestInvoice,
+  deposit,
+  divisorMode = 'STANDARD_30',
+  deductionAmount = 0,
+  deductionReason = '',
+  createMidCycleProrata = false
+}) {
+  const mutations = [
+    {
+      table: 'stays',
+      action: 'UPDATE',
+      id: stay.id,
+      patch: { status: 'VACATED', actual_checkout_date: vacateDate }
+    }
+  ];
+
+  if (
+    createMidCycleProrata &&
+    latestInvoice &&
+    vacateDate >= latestInvoice.period_start &&
+    vacateDate < latestInvoice.period_end
+  ) {
+    const calc = previewMidCycleVacateBill({
+      cycleStartDate: latestInvoice.period_start,
+      vacateDate,
+      monthlyRent: stay.monthly_rent,
+      divisorMode
+    });
+    const { netPayable } = computeInvoiceAmounts({
+      baseAmount: calc.amount,
+      addonsAmount: latestInvoice.addons_amount,
+      discountAmount: latestInvoice.discount_amount,
+      amountPaid: latestInvoice.amount_paid
+    });
+    mutations.push({
+      table: 'invoices',
+      action: 'UPDATE',
+      id: latestInvoice.id,
+      patch: {
+        invoice_type: 'PRORATA_MOVEOUT',
+        period_end: vacateDate,
+        total_days: calc.totalDays,
+        daily_rate_used: calc.dailyRateUsed,
+        divisor_mode: calc.divisorMode,
+        divisor_days: calc.divisorDays,
+        base_amount: calc.amount,
+        net_payable: netPayable,
+        status: resolveInvoiceStatus({
+          netPayable,
+          amountPaid: latestInvoice.amount_paid,
+          dueDate: latestInvoice.due_date
+        }),
+        formula_breakdown: calc.formulaBreakdown
+      }
+    });
+  }
+
+  if (deposit && deposit.refund_status === 'HELD') {
+    mutations.push({
+      table: 'deposits',
+      action: 'UPDATE',
+      id: deposit.id,
+      patch: {
+        deduction_amount: Number(deductionAmount || 0),
+        deduction_reason: deductionReason || '',
+        refund_status: 'PENDING_REFUND'
+      }
+    });
+  }
+
+  await dbClient.mutate(mutations, role);
+}
+/**
+ * Admin-only: Updates a single tenant stay's monthly rent, billing cycle day,
+ * pro-rata divisor mode, and expected security deposit without affecting any other tenant or room.
+ * @param {object} params
+ * @returns {Promise<void>}
+ */
+export async function updateTenantStayTerms({
+  role,
+  stay,
+  monthlyRent,
+  billingCycleDay,
+  prorataDivisorMode,
+  securityDepositExpected,
+  deposit = null
+}) {
+  if (role !== 'ADMIN') {
+    throw new Error('RBAC Denied: Only Super Admin can edit a resident’s rent or billing cycle.');
+  }
+
+  const mutations = [
+    {
+      table: 'stays',
+      action: 'UPDATE',
+      id: stay.id,
+      patch: {
+        monthly_rent: Number(monthlyRent),
+        billing_cycle_day: Number(billingCycleDay),
+        prorata_divisor_mode: prorataDivisorMode,
+        security_deposit_expected: Number(securityDepositExpected || 0)
+      }
+    }
+  ];
+
+  if (deposit) {
+    mutations.push({
+      table: 'deposits',
+      action: 'UPDATE',
+      id: deposit.id,
+      patch: { expected_amount: Number(securityDepositExpected || 0) }
+    });
+  } else if (Number(securityDepositExpected || 0) > 0) {
+    mutations.push({
+      table: 'deposits',
+      action: 'INSERT',
+      record: {
+        id: generateUUID(),
+        stay_id: stay.id,
+        tenant_id: stay.tenant_id,
+        deposit_type: 'SECURITY_DEPOSIT',
+        expected_amount: Number(securityDepositExpected),
+        paid_amount: 0,
+        deduction_amount: 0,
+        deduction_reason: '',
+        refunded_amount: 0,
+        refund_status: 'HELD',
+        refund_approved_by_admin: 0,
+        refund_date: null,
+        refund_mode: '',
+        refund_reference: '',
+        notes: 'Added via stay terms update'
+      }
+    });
+  }
+
+  await dbClient.mutate(mutations, role);
+}
