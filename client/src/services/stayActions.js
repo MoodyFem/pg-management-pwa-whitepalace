@@ -40,7 +40,7 @@ export async function createOrUpdateTenant({ existingTenantId, tenantData, role 
 
 /**
  * Allocates a Monthly Tenant to a free bed with transparent pro-rata billing,
- * optional security deposit, optional initial payment, and Admin-only promo/override support.
+ * atomic bed status update, optional security deposit, and Admin-only promo/override support.
  * @param {object} params
  * @returns {Promise<{stayId: string, invoiceId: string, tenantId: string}>}
  */
@@ -162,12 +162,20 @@ export async function allocateMonthlyTenant({
         actual_checkout_date: null,
         billing_cycle_day: Number(billingCycleDay),
         prorata_divisor_mode: divisorMode || 'STANDARD_30',
+        grace_until_date: null,
+        grace_notes: '',
         monthly_rent: Number(monthlyRent),
         daily_rate: 0,
         number_of_days: 0,
         security_deposit_expected: Number(securityDepositExpected || 0),
         notes
       }
+    },
+    {
+      table: 'beds',
+      action: 'UPDATE',
+      id: bed.id,
+      patch: { status: 'MONTHLY' }
     },
     {
       table: 'invoices',
@@ -296,8 +304,7 @@ export async function allocateMonthlyTenant({
 }
 
 /**
- * Allocates a Daily / Short-Stay Guest to a currently free bed, enforcing
- * Admin-configured daily rate bounds for Staff and Advance Booking clash prevention.
+ * Allocates a Daily / Short-Stay Guest to a currently free bed, atomically updating bed status.
  * @param {object} params
  * @returns {Promise<{stayId: string, invoiceId: string, tenantId: string}>}
  */
@@ -388,12 +395,20 @@ export async function allocateDailyStay({
         actual_checkout_date: null,
         billing_cycle_day: 0,
         prorata_divisor_mode: 'STANDARD_30',
+        grace_until_date: null,
+        grace_notes: '',
         monthly_rent: 0,
         daily_rate: rate,
         number_of_days: numberOfDays,
         security_deposit_expected: Number(keyDepositExpected || 0),
         notes
       }
+    },
+    {
+      table: 'beds',
+      action: 'UPDATE',
+      id: bed.id,
+      patch: { status: 'DAILY' }
     },
     {
       table: 'invoices',
@@ -570,7 +585,8 @@ export async function extendDailyStay({
     const status = resolveInvoiceStatus({
       netPayable,
       amountPaid: dailyInvoice.amount_paid,
-      dueDate: dailyInvoice.due_date
+      dueDate: dailyInvoice.due_date,
+      graceUntilDate: stay.grace_until_date
     });
     mutations.push({
       table: 'invoices',
@@ -591,27 +607,43 @@ export async function extendDailyStay({
 }
 
 /**
- * Marks an active Daily Stay as vacated/checked-out.
+ * Admin-only: Marks an active Daily Stay as vacated/checked-out and frees the bed.
  * @param {object} params
  * @returns {Promise<void>}
  */
-export async function checkoutDailyStay({ role, stay, checkoutDate = todayISO() }) {
-  await dbClient.mutate(
-    [
-      {
-        table: 'stays',
-        action: 'UPDATE',
-        id: stay.id,
-        patch: { status: 'VACATED', actual_checkout_date: checkoutDate }
+export async function checkoutDailyStay({ role, stay, bed, checkoutDate = todayISO() }) {
+  if (role !== 'ADMIN') {
+    throw new Error('RBAC Denied: Only Super Admin can mark a bed vacant.');
+  }
+
+  const mutations = [
+    {
+      table: 'stays',
+      action: 'UPDATE',
+      id: stay.id,
+      patch: {
+        status: 'VACATED',
+        actual_checkout_date: checkoutDate,
+        grace_until_date: null
       }
-    ],
-    role
-  );
+    }
+  ];
+
+  const targetBedId = bed?.id || stay.bed_id;
+  if (targetBedId) {
+    mutations.push({
+      table: 'beds',
+      action: 'UPDATE',
+      id: targetBedId,
+      patch: { status: 'FREE' }
+    });
+  }
+
+  await dbClient.mutate(mutations, role);
 }
 
 /**
- * Seamlessly transitions an active Daily Stay guest into a Monthly Tenant on the same bed,
- * generating the initial Pro-Rata / Full Cycle invoice and optional Security Deposit record.
+ * Seamlessly transitions an active Daily Stay guest into a Monthly Tenant on the same bed.
  * @param {object} params
  * @returns {Promise<{newStayId: string, invoiceId: string}>}
  */
@@ -647,7 +679,7 @@ export async function convertDailyGuestToMonthly({
       table: 'stays',
       action: 'UPDATE',
       id: dailyStay.id,
-      patch: { status: 'CONVERTED', actual_checkout_date: conversionDate }
+      patch: { status: 'CONVERTED', actual_checkout_date: conversionDate, grace_until_date: null }
     },
     {
       table: 'stays',
@@ -667,12 +699,20 @@ export async function convertDailyGuestToMonthly({
         actual_checkout_date: null,
         billing_cycle_day: Number(billingCycleDay),
         prorata_divisor_mode: divisorMode || 'STANDARD_30',
+        grace_until_date: null,
+        grace_notes: '',
         monthly_rent: Number(monthlyRent),
         daily_rate: 0,
         number_of_days: 0,
         security_deposit_expected: Number(securityDepositExpected || 0),
         notes: `Converted from Daily Stay (${dailyStay.check_in_date})`
       }
+    },
+    {
+      table: 'beds',
+      action: 'UPDATE',
+      id: bed.id,
+      patch: { status: 'MONTHLY' }
     },
     {
       table: 'invoices',
@@ -741,8 +781,8 @@ export async function convertDailyGuestToMonthly({
 }
 
 /**
- * Vacates an active Monthly Stay, optionally applying a mid-cycle pro-rata move-out
- * adjustment to the current invoice and queuing the Security Deposit for refund.
+ * Admin-only: Vacates an active Monthly Stay, frees the bed, optionally applies mid-cycle
+ * pro-rata adjustment, and queues Security Deposit for refund.
  * @param {object} params
  * @returns {Promise<void>}
  */
@@ -757,12 +797,26 @@ export async function vacateMonthlyStay({
   deductionReason = '',
   createMidCycleProrata = false
 }) {
+  if (role !== 'ADMIN') {
+    throw new Error('RBAC Denied: Only Super Admin can vacate or mark a bed vacant.');
+  }
+
   const mutations = [
     {
       table: 'stays',
       action: 'UPDATE',
       id: stay.id,
-      patch: { status: 'VACATED', actual_checkout_date: vacateDate }
+      patch: {
+        status: 'VACATED',
+        actual_checkout_date: vacateDate,
+        grace_until_date: null
+      }
+    },
+    {
+      table: 'beds',
+      action: 'UPDATE',
+      id: stay.bed_id,
+      patch: { status: 'FREE' }
     }
   ];
 
@@ -822,6 +876,7 @@ export async function vacateMonthlyStay({
 
   await dbClient.mutate(mutations, role);
 }
+
 /**
  * Admin-only: Updates a single tenant stay's monthly rent, billing cycle day,
  * pro-rata divisor mode, and expected security deposit without affecting any other tenant or room.
@@ -887,4 +942,49 @@ export async function updateTenantStayTerms({
   }
 
   await dbClient.mutate(mutations, role);
+}
+
+/**
+ * Admin-only: Sets or clears a grace period before vacating an active stay,
+ * keeping the bed status as GRACE_PERIOD while active.
+ * @param {object} params
+ * @returns {Promise<void>}
+ */
+export async function setStayGracePeriodAdmin({
+  role,
+  stay,
+  graceUntilDate,
+  graceNotes = ''
+}) {
+  if (role !== 'ADMIN') {
+    throw new Error('RBAC Denied: Only Super Admin can set or extend a grace period.');
+  }
+
+  const hasGrace = Boolean(graceUntilDate);
+  const nextBedStatus = hasGrace
+    ? 'GRACE_PERIOD'
+    : stay.stay_type === 'DAILY'
+    ? 'DAILY'
+    : 'MONTHLY';
+
+  await dbClient.mutate(
+    [
+      {
+        table: 'stays',
+        action: 'UPDATE',
+        id: stay.id,
+        patch: {
+          grace_until_date: hasGrace ? graceUntilDate : null,
+          grace_notes: graceNotes.trim()
+        }
+      },
+      {
+        table: 'beds',
+        action: 'UPDATE',
+        id: stay.bed_id,
+        patch: { status: nextBedStatus }
+      }
+    ],
+    role
+  );
 }

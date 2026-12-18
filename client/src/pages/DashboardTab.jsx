@@ -11,15 +11,22 @@ import {
 import { formatDateDisplay, formatINR, formatShortDate, todayISO } from '../domain/formatters.js';
 import { buildInvoiceWhatsAppText, openWhatsAppShare } from '../domain/whatsapp.js';
 
+const STATUS_BADGE = {
+  OVERDUE: { label: 'Overdue', cls: 'bg-rose-100 text-rose-700' },
+  DUE_TODAY: { label: 'Due Today', cls: 'bg-orange-100 text-orange-800' },
+  DUE_SOON: { label: 'Due Soon', cls: 'bg-amber-100 text-amber-800' },
+  PARTIAL: { label: 'Partial', cls: 'bg-amber-100 text-amber-800' },
+  SCHEDULED: { label: 'Scheduled', cls: 'bg-slate-200 text-slate-700' },
+  PAID: { label: 'Paid', cls: 'bg-emerald-100 text-emerald-800' }
+};
+
 /**
- * Due-date and daily-checkout centric Dashboard showing Vacant Beds KPI, Total Due KPI,
- * Today's Daily Stay Checkouts, Upcoming & Overdue Monthly Rent Cycles, and Advance Check-ins.
+ * Due-date and daily-checkout centric Dashboard.
+ * Hides "Total Due" KPI from Staff and expands Vacant Beds to full width for Staff.
  * @param {object} props
- * @param {object} props.data
- * @param {Function} props.onNavigateTab
- * @param {Function} props.onQuickPayInvoice
  */
-export function DashboardTab({ data, onNavigateTab, onQuickPayInvoice }) {
+export function DashboardTab({ data, role, onNavigateTab, onQuickPayInvoice }) {
+  const isAdmin = role === 'ADMIN';
   const today = todayISO();
   const { stats, enrichedInvoices, stays, bookings, tenantById, unitById, bedById, settingsMap } =
     data;
@@ -73,11 +80,11 @@ export function DashboardTab({ data, onNavigateTab, onQuickPayInvoice }) {
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 gap-2.5">
+      <div className={`grid gap-2.5 ${isAdmin ? 'grid-cols-2' : 'grid-cols-1'}`}>
         <button
           type="button"
           onClick={() => onNavigateTab('rooms')}
-          className="pg-card tap-target text-left transition active:scale-[0.99]"
+          className="pg-card tap-target w-full text-left transition active:scale-[0.99]"
         >
           <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
             <span>Vacant Beds</span>
@@ -92,20 +99,24 @@ export function DashboardTab({ data, onNavigateTab, onQuickPayInvoice }) {
           </p>
         </button>
 
-        <button
-          type="button"
-          onClick={() => onNavigateTab('payments')}
-          className="pg-card tap-target text-left transition active:scale-[0.99]"
-        >
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-            <span>Total Due</span>
-            <IndianRupee className="h-4 w-4 text-rose-600" />
-          </div>
-          <p className="mt-1 text-2xl font-extrabold text-rose-700">{formatINR(totalReceivable)}</p>
-          <p className="mt-0.5 text-[11px] text-slate-500">
-            {stats.overdueInvoicesCount} Overdue • {dueInvoices.length} Open
-          </p>
-        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={() => onNavigateTab('payments')}
+            className="pg-card tap-target text-left transition active:scale-[0.99]"
+          >
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+              <span>Total Due</span>
+              <IndianRupee className="h-4 w-4 text-rose-600" />
+            </div>
+            <p className="mt-1 text-2xl font-extrabold text-rose-700">
+              {formatINR(totalReceivable)}
+            </p>
+            <p className="mt-0.5 text-[11px] text-slate-500">
+              {stats.overdueInvoicesCount} Overdue • {dueInvoices.length} Open
+            </p>
+          </button>
+        )}
       </div>
 
       <section className="pg-card">
@@ -170,6 +181,7 @@ export function DashboardTab({ data, onNavigateTab, onQuickPayInvoice }) {
         ) : (
           <div className="space-y-2.5">
             {dueInvoices.slice(0, 6).map((inv) => {
+              const badge = STATUS_BADGE[inv.computedStatus] || STATUS_BADGE.SCHEDULED;
               const isOverdue = inv.computedStatus === 'OVERDUE';
               return (
                 <div
@@ -183,15 +195,9 @@ export function DashboardTab({ data, onNavigateTab, onQuickPayInvoice }) {
                       <p className="truncate text-xs font-bold text-slate-900">
                         {inv.tenant_name}
                         <span
-                          className={`ml-1.5 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
-                            isOverdue
-                              ? 'bg-rose-100 text-rose-700'
-                              : inv.computedStatus === 'PARTIAL'
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-slate-200 text-slate-700'
-                          }`}
+                          className={`ml-1.5 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}
                         >
-                          {inv.computedStatus}
+                          {badge.label}
                         </span>
                       </p>
                       <p className="text-[11px] text-slate-600">

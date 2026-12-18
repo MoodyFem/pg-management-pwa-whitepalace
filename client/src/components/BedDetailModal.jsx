@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRightLeft,
   CalendarClock,
+  Clock,
   Edit3,
   LogOut,
   Phone,
@@ -21,6 +22,7 @@ import {
   checkoutDailyStay,
   convertDailyGuestToMonthly,
   extendDailyStay,
+  setStayGracePeriodAdmin,
   updateTenantStayTerms,
   vacateMonthlyStay
 } from '../services/stayActions.js';
@@ -29,8 +31,9 @@ import { buildInvoiceWhatsAppText, openWhatsAppShare } from '../domain/whatsapp.
 import { previewCheckInMonthlyBill, previewMidCycleVacateBill } from '../domain/prorata.js';
 
 /**
- * Occupied bed detail modal supporting independent per-tenant Rent/Cycle/Deposit/Pro-Rata editing,
- * WhatsApp receipt sharing, Daily Stay extension, Daily-to-Monthly conversion, and Vacate.
+ * Occupied bed detail modal supporting Grace Period badge & Admin-only Grace editor,
+ * per-tenant Rent/Cycle/Deposit/Pro-Rata editing, WhatsApp receipts, Daily extension/conversion,
+ * and Admin-only Mark Vacant / Vacate.
  * @param {object} props
  */
 export function BedDetailModal({ open, onClose, unit, bed, bedStatus, data, role }) {
@@ -47,6 +50,8 @@ export function BedDetailModal({ open, onClose, unit, bed, bedStatus, data, role
   const [monthlyRent, setMonthlyRent] = useState(Number(unit?.rent_2_sharing || 10500));
   const [secDeposit, setSecDeposit] = useState(Number(settings.default_security_deposit || 10000));
   const [editDivisorMode, setEditDivisorMode] = useState(stayDivisorMode);
+  const [graceUntilDate, setGraceUntilDate] = useState(stay?.grace_until_date || addDaysISO(todayISO(), 3));
+  const [graceNotes, setGraceNotes] = useState(stay?.grace_notes || '');
   const [vacateDate, setVacateDate] = useState(todayISO());
   const [useVacateProrata, setUseVacateProrata] = useState(true);
   const [deductionAmt, setDeductionAmt] = useState(0);
@@ -64,8 +69,19 @@ export function BedDetailModal({ open, onClose, unit, bed, bedStatus, data, role
     setCycleDay(Number(stay.billing_cycle_day ?? 1));
     setSecDeposit(Number(stay.security_deposit_expected || 0));
     setEditDivisorMode(stay.prorata_divisor_mode || 'STANDARD_30');
+    setGraceUntilDate(stay.grace_until_date || addDaysISO(todayISO(), 3));
+    setGraceNotes(stay.grace_notes || '');
     setError('');
-  }, [stay?.id, stay?.monthly_rent, stay?.billing_cycle_day, stay?.security_deposit_expected, stay?.prorata_divisor_mode, unit?.rent_2_sharing]);
+  }, [
+    stay?.id,
+    stay?.monthly_rent,
+    stay?.billing_cycle_day,
+    stay?.security_deposit_expected,
+    stay?.prorata_divisor_mode,
+    stay?.grace_until_date,
+    stay?.grace_notes,
+    unit?.rent_2_sharing
+  ]);
 
   const stayInvoices = useMemo(
     () =>
@@ -166,6 +182,15 @@ export function BedDetailModal({ open, onClose, unit, bed, bedStatus, data, role
                   stayDivisorMode === 'ACTUAL_DAYS' ? 'Actual Days' : '30-Day Divisor'
                 }`}
           </p>
+          {stay.grace_until_date && (
+            <div className="mt-2 flex items-center gap-1.5 rounded-lg bg-amber-100 px-2.5 py-1.5 font-semibold text-amber-900">
+              <Clock className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                Grace Period until <strong>{formatDateDisplay(stay.grace_until_date)}</strong>
+                {stay.grace_notes ? ` — ${stay.grace_notes}` : ''}
+              </span>
+            </div>
+          )}
         </div>
 
         {subView === 'SUMMARY' && (
@@ -218,38 +243,58 @@ export function BedDetailModal({ open, onClose, unit, bed, bedStatus, data, role
                 >
                   <ArrowRightLeft className="h-4 w-4" /> Convert to Monthly Tenant
                 </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() =>
-                    runAction(async () => {
-                      await checkoutDailyStay({ role, stay });
-                      onClose();
-                    })
-                  }
-                  className="pg-btn-primary bg-slate-800"
-                >
-                  <LogOut className="h-4 w-4" /> Complete Daily Check-out
-                </button>
+                {isAdmin && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setSubView('GRACE')}
+                      className="pg-btn-secondary border-amber-300 bg-amber-50 text-amber-900"
+                    >
+                      <Clock className="h-4 w-4" /> Admin: Set / Extend Grace Period
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        runAction(async () => {
+                          await checkoutDailyStay({ role, stay, bed });
+                          onClose();
+                        })
+                      }
+                      className="pg-btn-primary bg-slate-800"
+                    >
+                      <LogOut className="h-4 w-4" /> Admin: Mark Vacant / Check-out
+                    </button>
+                  </>
+                )}
               </div>
             ) : (
               <div className="grid gap-2">
                 {isAdmin && (
-                  <button
-                    type="button"
-                    onClick={() => setSubView('EDIT_STAY')}
-                    className="pg-btn-secondary w-full border-teal-300 bg-teal-50 text-teal-900"
-                  >
-                    <Edit3 className="h-4 w-4" /> Edit This Tenant&apos;s Rent / Cycle / Deposit
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setSubView('EDIT_STAY')}
+                      className="pg-btn-secondary w-full border-teal-300 bg-teal-50 text-teal-900"
+                    >
+                      <Edit3 className="h-4 w-4" /> Edit This Tenant&apos;s Rent / Cycle / Deposit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSubView('GRACE')}
+                      className="pg-btn-secondary w-full border-amber-300 bg-amber-50 text-amber-900"
+                    >
+                      <Clock className="h-4 w-4" /> Admin: Set / Extend Grace Period
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSubView('VACATE')}
+                      className="pg-btn-secondary w-full border-rose-300 bg-rose-50 text-rose-800"
+                    >
+                      <LogOut className="h-4 w-4" /> Admin: Mark Vacant / Vacate Resident
+                    </button>
+                  </>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setSubView('VACATE')}
-                  className="pg-btn-secondary w-full border-rose-300 bg-rose-50 text-rose-800"
-                >
-                  <LogOut className="h-4 w-4" /> Vacate / Move-out Resident
-                </button>
               </div>
             )}
 
@@ -269,6 +314,81 @@ export function BedDetailModal({ open, onClose, unit, bed, bedStatus, data, role
               </button>
             )}
           </div>
+        )}
+
+        {subView === 'GRACE' && isAdmin && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              runAction(async () => {
+                await setStayGracePeriodAdmin({
+                  role,
+                  stay,
+                  graceUntilDate,
+                  graceNotes
+                });
+                setSubView('SUMMARY');
+              });
+            }}
+            className="space-y-3 rounded-xl border border-amber-200 bg-amber-50/50 p-3 text-xs"
+          >
+            <p className="font-bold text-amber-900">
+              Admin: Grace Period (Bed remains Occupied)
+            </p>
+            <div>
+              <label className="pg-label">Grace Until Date</label>
+              <input
+                type="date"
+                value={graceUntilDate}
+                min={todayISO()}
+                onChange={(e) => setGraceUntilDate(e.target.value)}
+                className="pg-input"
+                required
+              />
+            </div>
+            <div>
+              <label className="pg-label">Notes (Optional)</label>
+              <input
+                type="text"
+                value={graceNotes}
+                onChange={(e) => setGraceNotes(e.target.value)}
+                placeholder="e.g., Moving out Sunday evening"
+                className="pg-input"
+              />
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setSubView('SUMMARY')}
+                className="pg-btn-secondary flex-1"
+              >
+                Back
+              </button>
+              {stay.grace_until_date && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    runAction(async () => {
+                      await setStayGracePeriodAdmin({
+                        role,
+                        stay,
+                        graceUntilDate: null,
+                        graceNotes: ''
+                      });
+                      setSubView('SUMMARY');
+                    })
+                  }
+                  className="pg-btn-secondary border-rose-200 text-rose-700"
+                >
+                  Clear
+                </button>
+              )}
+              <button type="submit" disabled={busy} className="pg-btn-primary flex-1 bg-amber-700">
+                Save Grace
+              </button>
+            </div>
+          </form>
         )}
 
         {subView === 'EDIT_STAY' && isAdmin && (
@@ -499,7 +619,7 @@ export function BedDetailModal({ open, onClose, unit, bed, bedStatus, data, role
           </form>
         )}
 
-        {subView === 'VACATE' && (
+        {subView === 'VACATE' && isAdmin && (
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -515,7 +635,7 @@ export function BedDetailModal({ open, onClose, unit, bed, bedStatus, data, role
                   deductionReason,
                   createMidCycleProrata: Boolean(useVacateProrata && vacatePreview)
                 });
-                if (isAdmin && refundNowAdmin && deposit) {
+                if (refundNowAdmin && deposit) {
                   await approveAndRefundDeposit({
                     role,
                     deposit,
@@ -579,17 +699,15 @@ export function BedDetailModal({ open, onClose, unit, bed, bedStatus, data, role
                     className="pg-input"
                   />
                 </div>
-                {isAdmin && (
-                  <label className="flex items-center gap-2 font-bold text-teal-800">
-                    <input
-                      type="checkbox"
-                      checked={refundNowAdmin}
-                      onChange={(e) => setRefundNowAdmin(e.target.checked)}
-                    />
-                    <ShieldCheck className="h-3.5 w-3.5" /> Admin: Refund Now
-                  </label>
-                )}
-                {isAdmin && refundNowAdmin && (
+                <label className="flex items-center gap-2 font-bold text-teal-800">
+                  <input
+                    type="checkbox"
+                    checked={refundNowAdmin}
+                    onChange={(e) => setRefundNowAdmin(e.target.checked)}
+                  />
+                  <ShieldCheck className="h-3.5 w-3.5" /> Admin: Refund Now
+                </label>
+                {refundNowAdmin && (
                   <div className="grid grid-cols-2 gap-2">
                     <select
                       value={refundMode}

@@ -1,13 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import {
-  Edit3,
-  IndianRupee,
-  Share2,
-  ShieldCheck,
-  Trash2
-} from 'lucide-react';
+import { Edit3, IndianRupee, Share2, ShieldCheck, Trash2 } from 'lucide-react';
 import { formatDateDisplay, formatINR, formatShortDate } from '../domain/formatters.js';
-import { buildDepositWhatsAppText, buildInvoiceWhatsAppText, openWhatsAppShare } from '../domain/whatsapp.js';
+import {
+  buildDepositWhatsAppText,
+  buildInvoiceWhatsAppText,
+  openWhatsAppShare
+} from '../domain/whatsapp.js';
 import {
   AdminDepositRefundModal,
   AdminInvoiceAdjustModal,
@@ -16,17 +14,24 @@ import {
 } from '../components/PaymentModals.jsx';
 import { softDeleteRecordAdmin } from '../services/ledgerActions.js';
 
+const INVOICE_BADGE = {
+  PAID: { label: 'Paid', cls: 'bg-emerald-100 text-emerald-800' },
+  OVERDUE: { label: 'Overdue', cls: 'bg-rose-100 text-rose-700' },
+  DUE_TODAY: { label: 'Due Today', cls: 'bg-orange-100 text-orange-800' },
+  DUE_SOON: { label: 'Due Soon', cls: 'bg-amber-100 text-amber-800' },
+  PARTIAL: { label: 'Partial', cls: 'bg-amber-100 text-amber-800' },
+  SCHEDULED: { label: 'Scheduled', cls: 'bg-slate-200 text-slate-700' }
+};
+
 /**
  * Payments, Rent Cycles, Daily Stay Bills, Security Deposits, and Transaction Ledger
- * with status filters, Admin-only adjustments/refund approvals, and WhatsApp receipt sharing.
+ * with Due Soon / Scheduled / Overdue status progression and auto-WhatsApp Paid receipts.
  * @param {object} props
- * @param {object} props.data
- * @param {'ADMIN'|'STAFF'} props.role
  */
 export function PaymentsTab({ data, role }) {
   const isAdmin = role === 'ADMIN';
-  const [section, setSection] = useState('INVOICES'); // 'INVOICES' | 'DEPOSITS' | 'HISTORY'
-  const [statusFilter, setStatusFilter] = useState('OPEN'); // 'OPEN' | 'OVERDUE' | 'PENDING' | 'PARTIAL' | 'PAID' | 'ALL'
+  const [section, setSection] = useState('INVOICES');
+  const [statusFilter, setStatusFilter] = useState('OPEN');
 
   const [payInvoiceTarget, setPayInvoiceTarget] = useState(null);
   const [adjustInvoiceTarget, setAdjustInvoiceTarget] = useState(null);
@@ -38,6 +43,9 @@ export function PaymentsTab({ data, role }) {
       if (inv.status === 'VOID') return false;
       if (statusFilter === 'ALL') return true;
       if (statusFilter === 'OPEN') return inv.computedStatus !== 'PAID';
+      if (statusFilter === 'DUE_SOON') {
+        return inv.computedStatus === 'DUE_SOON' || inv.computedStatus === 'DUE_TODAY';
+      }
       return inv.computedStatus === statusFilter;
     });
   }, [data.enrichedInvoices, statusFilter]);
@@ -49,7 +57,6 @@ export function PaymentsTab({ data, role }) {
 
   return (
     <div className="space-y-4">
-      {/* Sub-Section Switcher */}
       <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
         {[
           { id: 'INVOICES', label: 'Rent & Daily' },
@@ -69,14 +76,14 @@ export function PaymentsTab({ data, role }) {
         ))}
       </div>
 
-      {/* INVOICES LEDGER */}
       {section === 'INVOICES' && (
         <div className="space-y-3">
           <div className="flex gap-1.5 overflow-x-auto pb-0.5">
             {[
               { id: 'OPEN', label: 'Due / Open' },
               { id: 'OVERDUE', label: 'Overdue' },
-              { id: 'PENDING', label: 'Due Soon' },
+              { id: 'DUE_SOON', label: 'Due Soon' },
+              { id: 'SCHEDULED', label: 'Scheduled' },
               { id: 'PARTIAL', label: 'Partial' },
               { id: 'PAID', label: 'Paid' },
               { id: 'ALL', label: 'All' }
@@ -103,15 +110,7 @@ export function PaymentsTab({ data, role }) {
           ) : (
             <div className="space-y-2.5">
               {filteredInvoices.map((inv) => {
-                const badgeCls =
-                  inv.computedStatus === 'PAID'
-                    ? 'bg-emerald-100 text-emerald-800'
-                    : inv.computedStatus === 'OVERDUE'
-                    ? 'bg-rose-100 text-rose-700'
-                    : inv.computedStatus === 'PARTIAL'
-                    ? 'bg-amber-100 text-amber-800'
-                    : 'bg-slate-200 text-slate-700';
-
+                const badge = INVOICE_BADGE[inv.computedStatus] || INVOICE_BADGE.SCHEDULED;
                 return (
                   <div key={inv.id} className="pg-card space-y-2">
                     <div className="flex items-start justify-between gap-2">
@@ -120,8 +119,10 @@ export function PaymentsTab({ data, role }) {
                           <h3 className="truncate text-sm font-bold text-slate-900">
                             {inv.tenant_name}
                           </h3>
-                          <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${badgeCls}`}>
-                            {inv.computedStatus}
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${badge.cls}`}
+                          >
+                            {badge.label}
                           </span>
                         </div>
                         <p className="text-xs text-slate-600">
@@ -209,7 +210,6 @@ export function PaymentsTab({ data, role }) {
         </div>
       )}
 
-      {/* SECURITY DEPOSITS LEDGER */}
       {section === 'DEPOSITS' && (
         <div className="space-y-2.5">
           {data.enrichedDeposits.length === 0 ? (
@@ -295,7 +295,6 @@ export function PaymentsTab({ data, role }) {
         </div>
       )}
 
-      {/* PAYMENT TRANSACTIONS HISTORY */}
       {section === 'HISTORY' && (
         <div className="space-y-2">
           {data.payments.length === 0 ? (
@@ -353,6 +352,7 @@ export function PaymentsTab({ data, role }) {
           invoice={payInvoiceTarget}
           stay={data.stayById[payInvoiceTarget.stay_id] || null}
           role={role}
+          settingsMap={data.settingsMap}
           onClose={() => setPayInvoiceTarget(null)}
         />
       )}

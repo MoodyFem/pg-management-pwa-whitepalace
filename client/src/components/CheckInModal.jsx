@@ -28,15 +28,14 @@ const CYCLE_OPTIONS = [
 ];
 
 /**
- * Bed allocation modal supporting Monthly Check-in (with live Pro-Rata math),
- * Daily Short-Stay (with configurable tariff & advance clash guard), and Advance Booking.
+ * Bed allocation modal supporting Monthly Check-in (per-stay Pro-Rata divisor),
+ * Daily Short-Stay, and Advance Booking (future check-in dates auto-route to RESERVED).
  * @param {object} props
  */
 export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, role }) {
   const settings = data.settingsMap || {};
   const isAdmin = role === 'ADMIN';
   const defaultDivisorMode = settings.prorata_divisor_mode || 'STANDARD_30';
-  const [divisorMode, setDivisorMode] = useState(defaultDivisorMode);
   const dailyMin = Number(settings.daily_rate_min || 300);
   const dailyMax = Number(settings.daily_rate_max || 500);
   const dailyDefault = Number(settings.daily_rate_default || 400);
@@ -62,6 +61,7 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
   const [checkInDate, setCheckInDate] = useState(todayISO());
   const [checkOutDate, setCheckOutDate] = useState(addDaysISO(todayISO(), 1));
   const [billingCycleDay, setBillingCycleDay] = useState(1);
+  const [divisorMode, setDivisorMode] = useState(defaultDivisorMode);
   const [monthlyRent, setMonthlyRent] = useState(unitDefaultRent);
   const [dailyRate, setDailyRate] = useState(dailyDefault);
   const [secDeposit, setSecDeposit] = useState(defaultSecDeposit);
@@ -84,11 +84,11 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
     setMonthlyRent(unitDefaultRent);
     setDailyRate(dailyDefault);
     setSecDeposit(defaultSecDeposit);
+    setKeyDeposit(0);
+    setCheckInDate(todayISO());
+    setCheckOutDate(addDaysISO(todayISO(), 1));
     setBillingCycleDay(1);
     setDivisorMode(defaultDivisorMode);
-    setKeyDeposit(0);
-    setCheckInDate(todayISO());  
-    setCheckOutDate(addDaysISO(todayISO(), 1));
     setSelectedTenantId('');
     setFullName('');
     setPhone('');
@@ -101,7 +101,9 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
     setManualProRata('');
     setOverrideReason('');
     setError('');
-  }, [open, mode, unitDefaultRent, dailyDefault, defaultSecDeposit]);
+  }, [open, mode, unitDefaultRent, dailyDefault, defaultSecDeposit, defaultDivisorMode]);
+
+  const isFutureCheckIn = checkInDate > todayISO();
 
   const monthlyPreview = useMemo(() => {
     try {
@@ -127,7 +129,7 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
   const dailyTotal = Math.round(dailyDays * Number(dailyRate || 0));
 
   const dailyValidation =
-    tabMode === 'DAILY'
+    tabMode === 'DAILY' && !isFutureCheckIn
       ? validateDailyStayAllocation({
           checkInDate,
           checkOutDate,
@@ -136,12 +138,13 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
         })
       : { allowed: true };
 
+  const effectiveAdvanceType = tabMode === 'ADVANCE' ? bookingType : tabMode;
   const advanceValidation =
-    tabMode === 'ADVANCE'
+    tabMode === 'ADVANCE' || isFutureCheckIn
       ? validateAdvanceBooking({
-          bookingType,
+          bookingType: effectiveAdvanceType,
           expectedCheckIn: checkInDate,
-          expectedCheckOut: bookingType === 'DAILY' ? checkOutDate : null,
+          expectedCheckOut: effectiveAdvanceType === 'DAILY' ? checkOutDate : null,
           activeStay: bedStatus?.activeStay,
           reservedBookings: bedStatus?.reservedBookings || []
         })
@@ -164,7 +167,7 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
         id_proof_number: idProofNumber.trim()
       };
 
-      if (tabMode === 'MONTHLY') {
+      if (tabMode === 'MONTHLY' && !isFutureCheckIn) {
         await allocateMonthlyTenant({
           role,
           unit,
@@ -186,7 +189,7 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
           activeStay: bedStatus?.activeStay,
           reservedBookings: bedStatus?.reservedBookings || []
         });
-      } else if (tabMode === 'DAILY') {
+      } else if (tabMode === 'DAILY' && !isFutureCheckIn) {
         await allocateDailyStay({
           role,
           unit,
@@ -207,19 +210,24 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
           reservedBookings: bedStatus?.reservedBookings || []
         });
       } else {
+        const tokenAmount =
+          tabMode === 'ADVANCE'
+            ? Number(advanceToken || 0)
+            : Number(rentPaidNow || 0) + Number(depositPaidNow || 0);
+
         await createAdvanceBooking({
           role,
           unit,
           bed,
           tenantId: selectedTenantId || null,
           tenantData,
-          bookingType,
+          bookingType: effectiveAdvanceType,
           expectedCheckinDate: checkInDate,
-          expectedCheckoutDate: bookingType === 'DAILY' ? checkOutDate : null,
+          expectedCheckoutDate: effectiveAdvanceType === 'DAILY' ? checkOutDate : null,
           agreedMonthlyRent: Number(monthlyRent),
           agreedDailyRate: Number(dailyRate),
-          agreedDeposit: bookingType === 'MONTHLY' ? Number(secDeposit) : Number(keyDeposit),
-          advanceTokenAmount: Number(advanceToken || 0),
+          agreedDeposit: effectiveAdvanceType === 'MONTHLY' ? Number(secDeposit) : Number(keyDeposit),
+          advanceTokenAmount: tokenAmount,
           advancePaymentMode: paymentMode,
           advanceReference: transactionRef.trim(),
           billingCycleDay: Number(billingCycleDay),
@@ -269,6 +277,16 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
             </button>
           ))}
         </div>
+
+        {isFutureCheckIn && tabMode !== 'ADVANCE' && (
+          <div className="flex items-start gap-2 rounded-xl border border-indigo-200 bg-indigo-50 p-2.5 text-xs text-indigo-900">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>
+              Future check-in date selected — this will be saved under{' '}
+              <strong>Bookings → Reserved</strong> until arrival.
+            </span>
+          </div>
+        )}
 
         {bedStatus?.maxDailyCheckoutDate && tabMode === 'DAILY' && (
           <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-800">
@@ -425,7 +443,8 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
                     className="pg-input font-bold"
                   />
                 </div>
-                <div>
+              </div>
+              <div>
                 <label className="pg-label">This Tenant&apos;s Pro-Rata Divisor</label>
                 <select
                   value={divisorMode}
@@ -435,7 +454,6 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
                   <option value="STANDARD_30">Standard 30-Day Month (Rent ÷ 30)</option>
                   <option value="ACTUAL_DAYS">Actual Days in Month (28/29/30/31)</option>
                 </select>
-              </div>
               </div>
               {monthlyPreview && (
                 <div className="rounded-xl border border-teal-200 bg-teal-50 p-2.5 text-xs text-teal-900">
@@ -447,7 +465,7 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
                   </p>
                 </div>
               )}
-              {isAdmin && tabMode === 'MONTHLY' && (
+              {isAdmin && tabMode === 'MONTHLY' && !isFutureCheckIn && (
                 <div className="space-y-2 border-t border-slate-200 pt-2">
                   <div className="grid grid-cols-2 gap-2">
                     <input
@@ -513,7 +531,7 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
                     value={checkOutDate}
                     min={addDaysISO(checkInDate, 1)}
                     max={
-                      tabMode === 'DAILY' && bedStatus?.maxDailyCheckoutDate
+                      tabMode === 'DAILY' && !isFutureCheckIn && bedStatus?.maxDailyCheckoutDate
                         ? bedStatus.maxDailyCheckoutDate
                         : undefined
                     }
@@ -564,7 +582,7 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
             </div>
           )}
 
-          {tabMode === 'ADVANCE' && !advanceValidation.allowed && (
+          {(tabMode === 'ADVANCE' || isFutureCheckIn) && !advanceValidation.allowed && (
             <p className="rounded-lg bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
               {advanceValidation.reason}
             </p>
@@ -636,8 +654,8 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
             type="submit"
             disabled={
               busy ||
-              (tabMode === 'DAILY' && !dailyValidation.allowed) ||
-              (tabMode === 'ADVANCE' && !advanceValidation.allowed)
+              !dailyValidation.allowed ||
+              !advanceValidation.allowed
             }
             className="pg-btn-primary"
           >
@@ -645,11 +663,11 @@ export function CheckInModal({ open, onClose, mode, unit, bed, bedStatus, data, 
             <span>
               {busy
                 ? 'Saving...'
+                : tabMode === 'ADVANCE' || isFutureCheckIn
+                ? 'Reserve Advance Booking'
                 : tabMode === 'MONTHLY'
                 ? 'Confirm Monthly Check-in'
-                : tabMode === 'DAILY'
-                ? 'Confirm Daily Stay'
-                : 'Reserve Advance'}
+                : 'Confirm Daily Stay'}
             </span>
           </button>
         </form>

@@ -1,16 +1,14 @@
 import React, { useRef, useState } from 'react';
 import { CheckCircle2, Download, HardDrive, ShieldCheck, Upload } from 'lucide-react';
 import { dbClient } from '../db/dbClient.js';
+import { deterministicUUID } from '../db/uuid.js';
 import { todayISO } from '../domain/formatters.js';
 import { saveSettingAdmin } from '../services/ledgerActions.js';
 
 /**
- * Local SQLite Backup & Restore controls (available to all roles) and
- * Admin-only PG Configuration (Pro-Rata divisor, Daily rate limits, PINs, Property info).
+ * Local SQLite Backup & Restore controls (all roles) and Admin-only PG Configuration
+ * including Auto-WhatsApp receipt toggle, default pro-rata divisor, daily rate bounds, and PINs.
  * @param {object} props
- * @param {object} props.data
- * @param {object} props.syncState
- * @param {'ADMIN'|'STAFF'} props.role
  */
 export function SettingsBackupPanel({ data, syncState, role }) {
   const isAdmin = role === 'ADMIN';
@@ -21,6 +19,7 @@ export function SettingsBackupPanel({ data, syncState, role }) {
   const [pgName, setPgName] = useState(settingsMap.pg_name || '');
   const [pgPhone, setPgPhone] = useState(settingsMap.pg_phone || '');
   const [divisorMode, setDivisorMode] = useState(settingsMap.prorata_divisor_mode || 'STANDARD_30');
+  const [autoWhatsApp, setAutoWhatsApp] = useState(settingsMap.auto_whatsapp_receipt !== '0');
   const [dailyMin, setDailyMin] = useState(settingsMap.daily_rate_min || '300');
   const [dailyMax, setDailyMax] = useState(settingsMap.daily_rate_max || '500');
   const [dailyDefault, setDailyDefault] = useState(settingsMap.daily_rate_default || '400');
@@ -77,6 +76,7 @@ export function SettingsBackupPanel({ data, syncState, role }) {
         ['pg_name', pgName],
         ['pg_phone', pgPhone],
         ['prorata_divisor_mode', divisorMode],
+        ['auto_whatsapp_receipt', autoWhatsApp ? '1' : '0'],
         ['daily_rate_min', dailyMin],
         ['daily_rate_max', dailyMax],
         ['daily_rate_default', dailyDefault],
@@ -88,6 +88,22 @@ export function SettingsBackupPanel({ data, syncState, role }) {
         const row = rowsByKey[key];
         if (row && String(row.setting_value) !== String(val)) {
           await saveSettingAdmin({ role, settingRow: row, newValue: val });
+        } else if (!row && key === 'auto_whatsapp_receipt') {
+          await dbClient.mutate(
+            [
+              {
+                table: 'settings',
+                action: 'INSERT',
+                record: {
+                  id: deterministicUUID(`seed:setting:${key}`),
+                  setting_key: key,
+                  setting_value: String(val),
+                  description: 'Auto-open WhatsApp receipt when payment is marked Paid (1/0)'
+                }
+              }
+            ],
+            role
+          );
         }
       }
       setMessage('PG Settings saved and queued for real-time sync.');
@@ -100,7 +116,6 @@ export function SettingsBackupPanel({ data, syncState, role }) {
 
   return (
     <div className="space-y-4">
-      {/* Local SQLite & IndexedDB Backup Card (All Users) */}
       <section className="pg-card space-y-3">
         <div className="flex items-center gap-2">
           <HardDrive className="h-4 w-4 text-teal-700" />
@@ -109,7 +124,7 @@ export function SettingsBackupPanel({ data, syncState, role }) {
         <p className="text-xs text-slate-600">
           Automatic IndexedDB snapshots run 300ms after every write.
           {syncState.lastBackupAt && (
-            <span className="block mt-0.5 text-[11px] text-emerald-700">
+            <span className="mt-0.5 block text-[11px] text-emerald-700">
               Last auto-backup: {new Date(syncState.lastBackupAt).toLocaleTimeString()}
             </span>
           )}
@@ -136,7 +151,6 @@ export function SettingsBackupPanel({ data, syncState, role }) {
         </div>
       </section>
 
-      {/* Admin-only PG Configuration */}
       {isAdmin && (
         <form onSubmit={handleSaveAdminSettings} className="pg-card space-y-3 text-xs">
           <div className="flex items-center gap-1.5 font-bold text-teal-800">
@@ -166,7 +180,7 @@ export function SettingsBackupPanel({ data, syncState, role }) {
           </div>
 
           <div>
-            <label className="pg-label">Pro-Rata Rent Divisor Mode</label>
+            <label className="pg-label">Default Pro-Rata Divisor (for new check-ins)</label>
             <select
               value={divisorMode}
               onChange={(e) => setDivisorMode(e.target.value)}
@@ -176,6 +190,16 @@ export function SettingsBackupPanel({ data, syncState, role }) {
               <option value="ACTUAL_DAYS">Actual Days in Month (28/29/30/31)</option>
             </select>
           </div>
+
+          <label className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 font-semibold text-emerald-900">
+            <input
+              type="checkbox"
+              checked={autoWhatsApp}
+              onChange={(e) => setAutoWhatsApp(e.target.checked)}
+              className="h-4 w-4 accent-emerald-700"
+            />
+            <span>Auto-open WhatsApp confirmation when a bill is Paid</span>
+          </label>
 
           <div className="grid grid-cols-3 gap-2">
             <div>

@@ -19,6 +19,7 @@ function ensureSchemaAndSeed() {
   }
 
   // Safe migrations for existing IndexedDB snapshots
+ /*
   const staysCols = queryRows('PRAGMA table_info(stays)');
   if (!staysCols.some((c) => c.name === 'prorata_divisor_mode')) {
     db.run("ALTER TABLE stays ADD COLUMN prorata_divisor_mode TEXT DEFAULT 'STANDARD_30'");
@@ -28,7 +29,27 @@ function ensureSchemaAndSeed() {
   if (!unitsCols.some((c) => c.name === 'sort_order')) {
     db.run('ALTER TABLE units ADD COLUMN sort_order INTEGER DEFAULT 100');
   }
+ */
+ const staysCols = queryRows('PRAGMA table_info(stays)');
+  if (!staysCols.some((c) => c.name === 'prorata_divisor_mode')) {
+    db.run("ALTER TABLE stays ADD COLUMN prorata_divisor_mode TEXT DEFAULT 'STANDARD_30'");
+  }
+  if (!staysCols.some((c) => c.name === 'grace_until_date')) {
+    db.run('ALTER TABLE stays ADD COLUMN grace_until_date TEXT');
+  }
+  if (!staysCols.some((c) => c.name === 'grace_notes')) {
+    db.run("ALTER TABLE stays ADD COLUMN grace_notes TEXT DEFAULT ''");
+  }
 
+  const bedsCols = queryRows('PRAGMA table_info(beds)');
+  if (!bedsCols.some((c) => c.name === 'status')) {
+    db.run("ALTER TABLE beds ADD COLUMN status TEXT NOT NULL DEFAULT 'FREE'");
+  }
+
+  const unitsCols = queryRows('PRAGMA table_info(units)');
+  if (!unitsCols.some((c) => c.name === 'sort_order')) {
+    db.run('ALTER TABLE units ADD COLUMN sort_order INTEGER DEFAULT 100');
+  }
   seedInitialPropertyData(db);
 }
 

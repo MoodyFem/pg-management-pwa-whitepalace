@@ -20,7 +20,8 @@ function assertAdmin(role, actionName) {
 }
 
 /**
- * Reserves a bed for a future Monthly or Daily Advance Booking and logs any token payment.
+ * Reserves a bed for a future Monthly or Daily Advance Booking, atomically updating bed status
+ * and logging any token payment.
  * @param {object} params
  * @returns {Promise<{bookingId: string, tenantId: string}>}
  */
@@ -72,6 +73,11 @@ export async function createAdvanceBooking({
 
   const bookingId = generateUUID();
   const token = Math.max(0, Number(advanceTokenAmount || 0));
+  const nextBedStatus = activeStay
+    ? activeStay.stay_type === 'DAILY'
+      ? 'DAILY'
+      : 'MONTHLY'
+    : 'RESERVED';
 
   const mutations = [
     {
@@ -99,6 +105,12 @@ export async function createAdvanceBooking({
         notes,
         converted_stay_id: null
       }
+    },
+    {
+      table: 'beds',
+      action: 'UPDATE',
+      id: bed.id,
+      patch: { status: nextBedStatus }
     }
   ];
 
@@ -129,21 +141,32 @@ export async function createAdvanceBooking({
 }
 
 /**
- * Cancels a reserved Advance Booking without deleting historical payment records.
+ * Cancels a reserved Advance Booking (writing CANCELLED, never hard-deleting)
+ * and atomically frees the bed if no active stay is occupying it.
  * @param {object} params
  * @returns {Promise<void>}
  */
-export async function cancelAdvanceBooking({ role, booking }) {
-  await dbClient.mutate(
-    [{ table: 'bookings', action: 'UPDATE', id: booking.id, patch: { status: 'CANCELLED' } }],
-    role
-  );
+export async function cancelAdvanceBooking({ role, booking, hasActiveStay = false }) {
+  const mutations = [
+    { table: 'bookings', action: 'UPDATE', id: booking.id, patch: { status: 'CANCELLED' } }
+  ];
+
+  if (!hasActiveStay && booking.bed_id) {
+    mutations.push({
+      table: 'beds',
+      action: 'UPDATE',
+      id: booking.bed_id,
+      patch: { status: 'FREE' }
+    });
+  }
+
+  await dbClient.mutate(mutations, role);
 }
 
 /**
- * Records a partial or full payment against an invoice and updates its status.
+ * Records a partial or full payment against an invoice and returns the updated totals/status.
  * @param {object} params
- * @returns {Promise<void>}
+ * @returns {Promise<{newPaid: number, newStatus: string, netPayable: number}>}
  */
 export async function logInvoicePayment({
   role,
@@ -164,7 +187,8 @@ export async function logInvoicePayment({
   const newStatus = resolveInvoiceStatus({
     netPayable: invoice.net_payable,
     amountPaid: newPaid,
-    dueDate: invoice.due_date
+    dueDate: invoice.due_date,
+    graceUntilDate: stay?.grace_until_date || null
   });
   const category =
     stay?.stay_type === 'DAILY' || invoice.invoice_type === 'DAILY_STAY' ? 'DAILY_STAY' : 'RENT';
@@ -199,6 +223,8 @@ export async function logInvoicePayment({
     ],
     role
   );
+
+  return { newPaid, newStatus, netPayable: Number(invoice.net_payable || 0) };
 }
 
 /**
@@ -618,7 +644,8 @@ export async function createUnitAdmin({
           unit_id: unitId,
           bed_label: labels[i],
           bed_index: i + 1,
-          is_active: i < cap ? 1 : 0
+          is_active: i < cap ? 1 : 0,
+          status: 'FREE'
         }
       });
     }

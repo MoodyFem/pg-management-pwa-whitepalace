@@ -1,18 +1,11 @@
 import React from 'react';
-import { BedDouble, CalendarClock, Settings2, Sun, User } from 'lucide-react';
+import { BedDouble, CalendarClock, Clock, Settings2, Sun, User } from 'lucide-react';
 import { formatINR, formatShortDate } from '../domain/formatters.js';
 
 /**
  * Color-coded rentable room card showing sharing mode, occupancy badge,
- * per-bed tariff, and interactive bed slots (Vacant / Monthly / Daily / Reserved).
+ * per-bed tariff, and interactive bed slots (Vacant / Monthly / Daily / Grace Period / Reserved).
  * @param {object} props
- * @param {object} props.unit
- * @param {Array<object>} props.beds
- * @param {Record<string, object>} props.bedStatusById
- * @param {boolean} props.isAdmin
- * @param {Function} props.onSelectVacantBed
- * @param {Function} props.onSelectOccupiedBed
- * @param {Function} props.onEditUnit
  */
 export function RoomCard({
   unit,
@@ -70,7 +63,7 @@ export function RoomCard({
               type="button"
               onClick={() => onEditUnit(unit)}
               className="tap-target flex items-center justify-center rounded-xl border border-slate-200 bg-slate-50 px-2 text-slate-600"
-              title="Configure Room Sharing & Rates"
+              title="Configure Room Number, Sharing & Rates"
             >
               <Settings2 className="h-4 w-4" />
             </button>
@@ -86,34 +79,47 @@ export function RoomCard({
 
           if (stay) {
             const isDaily = stay.stay_type === 'DAILY';
+            const inGrace = Boolean(stay.inGracePeriod);
+
             return (
               <button
                 key={bed.id}
                 type="button"
                 onClick={() => onSelectOccupiedBed(unit, bed, bs)}
                 className={`tap-target flex flex-col items-start rounded-xl border p-2.5 text-left transition active:scale-[0.98] ${
-                  isDaily ? 'border-sky-300 bg-sky-50' : 'border-teal-300 bg-teal-50/70'
+                  inGrace
+                    ? 'border-amber-300 bg-amber-50/70'
+                    : isDaily
+                    ? 'border-sky-300 bg-sky-50'
+                    : 'border-teal-300 bg-teal-50/70'
                 }`}
               >
                 <div className="flex w-full items-center justify-between">
                   <span className="text-[11px] font-bold text-slate-700">{bed.bed_label}</span>
                   <span
                     className={`rounded px-1.5 py-0.5 text-[9px] font-extrabold text-white ${
-                      isDaily ? 'bg-sky-600' : 'bg-teal-700'
+                      inGrace ? 'bg-amber-600' : isDaily ? 'bg-sky-600' : 'bg-teal-700'
                     }`}
                   >
-                    {isDaily ? 'DAILY' : 'MONTHLY'}
+                    {inGrace ? 'GRACE' : isDaily ? 'DAILY' : 'MONTHLY'}
                   </span>
                 </div>
                 <p className="mt-1 flex w-full items-center gap-1 truncate text-xs font-bold text-slate-900">
                   <User className="h-3 w-3 shrink-0" />
                   <span className="truncate">{stay.tenant_name}</span>
                 </p>
-                <p className="mt-0.5 text-[10px] text-slate-600">
-                  {isDaily
-                    ? `Out ${formatShortDate(stay.expected_checkout_date)}`
-                    : formatINR(stay.monthly_rent)}
-                </p>
+                {inGrace ? (
+                  <p className="mt-0.5 flex items-center gap-1 text-[10px] font-semibold text-amber-800">
+                    <Clock className="h-2.5 w-2.5" /> Grace till{' '}
+                    {formatShortDate(stay.grace_until_date)}
+                  </p>
+                ) : (
+                  <p className="mt-0.5 text-[10px] text-slate-600">
+                    {isDaily
+                      ? `Out ${formatShortDate(stay.expected_checkout_date)}`
+                      : formatINR(stay.monthly_rent)}
+                  </p>
+                )}
               </button>
             );
           }

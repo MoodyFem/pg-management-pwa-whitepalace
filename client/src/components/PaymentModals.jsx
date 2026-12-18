@@ -1,28 +1,32 @@
 import React, { useState } from 'react';
-import { CheckCircle2, ShieldCheck, Tag } from 'lucide-react';
+import { CheckCircle2, Share2, ShieldCheck, Tag } from 'lucide-react';
 import { ModalSheet } from './ModalSheet.jsx';
-import { formatDateDisplay, formatINR, todayISO } from '../domain/formatters.js';
+import { formatDateDisplay, formatINR, formatShortDate, todayISO } from '../domain/formatters.js';
 import {
   approveAndRefundDeposit,
   logDepositPayment,
   logInvoicePayment,
   updateInvoiceAdjustmentsAdmin
 } from '../services/ledgerActions.js';
+import {
+  buildPaidConfirmationWhatsAppText,
+  openWhatsAppShare
+} from '../domain/whatsapp.js';
 
 /**
  * Modal for recording partial or full payments against a Monthly or Daily Stay invoice.
+ * Automatically opens WhatsApp Thank-You receipt when marked PAID (configurable).
  * @param {object} props
- * @param {object} props.invoice
- * @param {object|null} props.stay
- * @param {'ADMIN'|'STAFF'} props.role
- * @param {Function} props.onClose
  */
-export function LogInvoicePaymentModal({ invoice, stay, role, onClose }) {
+export function LogInvoicePaymentModal({ invoice, stay, role, settingsMap = {}, onClose }) {
   const [amount, setAmount] = useState(String(invoice.balance || 0));
   const [paymentMode, setPaymentMode] = useState('UPI');
   const [transactionRef, setTransactionRef] = useState('');
   const [paymentDate, setPaymentDate] = useState(todayISO());
   const [notes, setNotes] = useState('');
+  const [sendWhatsAppOnPaid, setSendWhatsAppOnPaid] = useState(
+    settingsMap.auto_whatsapp_receipt !== '0'
+  );
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -31,7 +35,7 @@ export function LogInvoicePaymentModal({ invoice, stay, role, onClose }) {
     setError('');
     setBusy(true);
     try {
-      await logInvoicePayment({
+      const result = await logInvoicePayment({
         role,
         invoice,
         stay,
@@ -41,6 +45,23 @@ export function LogInvoicePaymentModal({ invoice, stay, role, onClose }) {
         paymentDate,
         notes: notes.trim()
       });
+
+      if (sendWhatsAppOnPaid && result.newStatus === 'PAID') {
+        const periodLabel = `${formatShortDate(invoice.period_start)} – ${formatShortDate(
+          invoice.period_end
+        )}`;
+        const message = buildPaidConfirmationWhatsAppText({
+          pgName: settingsMap.pg_name || 'White Palace Executive Ladies PG',
+          tenantName: invoice.tenant_name,
+          amountPaid: Number(amount),
+          roomNo: invoice.unit_number || invoice.unit_name,
+          bedLabel: invoice.bed_label,
+          periodLabel,
+          invoiceId: invoice.id
+        });
+        openWhatsAppShare({ phone: invoice.tenant_phone, message });
+      }
+
       onClose();
     } catch (err) {
       setError(err.message);
@@ -125,6 +146,17 @@ export function LogInvoicePaymentModal({ invoice, stay, role, onClose }) {
             className="pg-input"
           />
         </div>
+
+        <label className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 font-semibold text-emerald-900">
+          <input
+            type="checkbox"
+            checked={sendWhatsAppOnPaid}
+            onChange={(e) => setSendWhatsAppOnPaid(e.target.checked)}
+            className="h-4 w-4 accent-emerald-700"
+          />
+          <Share2 className="h-3.5 w-3.5 text-emerald-700" />
+          <span>Auto-open WhatsApp confirmation when Paid</span>
+        </label>
 
         {error && (
           <p className="rounded-xl bg-rose-50 px-3 py-2 font-semibold text-rose-700">{error}</p>
@@ -309,7 +341,7 @@ export function LogDepositPaymentModal({ deposit, role, onClose }) {
       subtitle={`${deposit.tenant_name} • ${deposit.unit_name} (${deposit.bed_label})`}
     >
       <form onSubmit={handleSubmit} className="space-y-3 text-xs">
-        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex justify-between">
+        <div className="flex justify-between rounded-xl border border-slate-200 bg-slate-50 p-3">
           <span>
             Paid: <strong>{formatINR(deposit.paid_amount)}</strong> /{' '}
             {formatINR(deposit.expected_amount)}

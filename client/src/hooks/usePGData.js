@@ -2,13 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { dbClient } from '../db/dbClient.js';
 import { syncEngine } from '../sync/syncEngine.js';
 import { evaluateBedStatus } from '../domain/availability.js';
-import { buildMissingMonthlyCycleInvoices } from '../domain/billing.js';
+import {
+  buildMissingMonthlyCycleInvoices,
+  resolveInvoiceStatus
+} from '../domain/billing.js';
 import { todayISO } from '../domain/formatters.js';
 
 /**
  * Reactive hook that initializes the SQLite Web Worker + WebSocket SyncEngine,
  * subscribes to local/remote DB changes, enriches relational PG views, and
- * deterministically generates missing recurring monthly cycle invoices.
+ * deterministically generates missing recurring monthly cycle invoices per stay.
  * @returns {{ready: boolean, syncState: object, data: object, reload: Function}}
  */
 export function usePGData() {
@@ -48,7 +51,9 @@ export function usePGData() {
     ] = await Promise.all([
       dbClient.query('SELECT * FROM buildings WHERE deleted_at IS NULL ORDER BY name ASC'),
       dbClient.query('SELECT * FROM floors WHERE deleted_at IS NULL ORDER BY floor_number ASC'),
-      dbClient.query('SELECT * FROM units WHERE deleted_at IS NULL ORDER BY COALESCE(sort_order, 100) ASC, CAST(unit_number AS INTEGER) ASC, unit_number ASC'),
+      dbClient.query(
+        'SELECT * FROM units WHERE deleted_at IS NULL ORDER BY COALESCE(sort_order, 100) ASC, CAST(unit_number AS INTEGER) ASC, unit_number ASC'
+      ),
       dbClient.query('SELECT * FROM beds WHERE deleted_at IS NULL ORDER BY bed_index ASC'),
       dbClient.query('SELECT * FROM tenants WHERE deleted_at IS NULL ORDER BY full_name ASC'),
       dbClient.query('SELECT * FROM bookings WHERE deleted_at IS NULL ORDER BY expected_checkin_date ASC'),
@@ -75,7 +80,7 @@ export function usePGData() {
       settings
     });
 
-if (!cycleGenLockRef.current) {
+    if (!cycleGenLockRef.current) {
       const missing = [];
 
       for (const stay of stays) {
@@ -129,6 +134,7 @@ if (!cycleGenLockRef.current) {
   }, [loadAll]);
 
   const data = useMemo(() => {
+    const today = todayISO();
     const settingsMap = Object.fromEntries(raw.settings.map((s) => [s.setting_key, s.setting_value]));
     const settingsRowsByKey = Object.fromEntries(raw.settings.map((s) => [s.setting_key, s]));
     const tenantById = Object.fromEntries(raw.tenants.map((t) => [t.id, t]));
@@ -138,20 +144,26 @@ if (!cycleGenLockRef.current) {
     const bedById = Object.fromEntries(raw.beds.map((b) => [b.id, b]));
     const stayById = Object.fromEntries(raw.stays.map((s) => [s.id, s]));
 
+    const normalizedBookings = raw.bookings.map((bk) => ({
+      ...bk,
+      status: String(bk.status || 'RESERVED').toUpperCase()
+    }));
+
     const activeStayByBedId = {};
     for (const st of raw.stays) {
-      if (st.status === 'ACTIVE') {
+      if (String(st.status || '').toUpperCase() === 'ACTIVE') {
         const tenant = tenantById[st.tenant_id];
         activeStayByBedId[st.bed_id] = {
           ...st,
           tenant_name: tenant?.full_name || 'Unknown',
-          tenant_phone: tenant?.phone || ''
+          tenant_phone: tenant?.phone || '',
+          inGracePeriod: Boolean(st.grace_until_date && st.grace_until_date >= today)
         };
       }
     }
 
     const reservedBookingsByBedId = {};
-    for (const bk of raw.bookings) {
+    for (const bk of normalizedBookings) {
       if (bk.status === 'RESERVED') {
         const tenant = tenantById[bk.tenant_id];
         const enrichedBk = {
@@ -178,13 +190,16 @@ if (!cycleGenLockRef.current) {
       });
     }
 
-    const today = todayISO();
     const enrichedInvoices = raw.invoices.map((inv) => {
+      const stay = stayById[inv.stay_id];
       const balance = Math.max(0, Number(inv.net_payable) - Number(inv.amount_paid));
-      let computedStatus = 'PENDING';
-      if (balance <= 0) computedStatus = 'PAID';
-      else if (Number(inv.amount_paid) > 0) computedStatus = 'PARTIAL';
-      else if (inv.due_date < today) computedStatus = 'OVERDUE';
+      const computedStatus = resolveInvoiceStatus({
+        netPayable: inv.net_payable,
+        amountPaid: inv.amount_paid,
+        dueDate: inv.due_date,
+        graceUntilDate: stay?.grace_until_date || null,
+        today
+      });
 
       return {
         ...inv,
@@ -193,6 +208,7 @@ if (!cycleGenLockRef.current) {
         tenant_name: tenantById[inv.tenant_id]?.full_name || 'Resident',
         tenant_phone: tenantById[inv.tenant_id]?.phone || '',
         unit_name: unitById[inv.unit_id]?.name || '',
+        unit_number: unitById[inv.unit_id]?.unit_number || '',
         bed_label: bedById[inv.bed_id]?.bed_label || ''
       };
     });
@@ -212,6 +228,7 @@ if (!cycleGenLockRef.current) {
     const activeBeds = raw.beds.filter((b) => Number(b.is_active) === 1);
     return {
       ...raw,
+      bookings: normalizedBookings,
       settingsMap,
       settingsRowsByKey,
       tenantById,
@@ -231,7 +248,7 @@ if (!cycleGenLockRef.current) {
         vacantBedsCount: activeBeds.filter((b) => !activeStayByBedId[b.id]).length,
         occupiedMonthlyCount: activeBeds.filter((b) => activeStayByBedId[b.id]?.stay_type === 'MONTHLY').length,
         occupiedDailyCount: activeBeds.filter((b) => activeStayByBedId[b.id]?.stay_type === 'DAILY').length,
-        reservedCount: raw.bookings.filter((b) => b.status === 'RESERVED').length,
+        reservedCount: normalizedBookings.filter((b) => b.status === 'RESERVED').length,
         overdueInvoicesCount: enrichedInvoices.filter((i) => i.computedStatus === 'OVERDUE').length
       }
     };

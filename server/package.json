@@ -10,6 +10,7 @@
   "dependencies": {
     "better-sqlite3": "^11.7.0",
     "express": "^4.21.2",
+    "pg-management-pwa": "file:..",
     "ws": "^8.18.0"
   }
 }

@@ -48,6 +48,7 @@ export function App() {
         {activeTab === 'dashboard' && (
           <DashboardTab
             data={data}
+            role={role}
             onNavigateTab={setActiveTab}
             onQuickPayInvoice={(inv) => setQuickPayInvoice(inv)}
           />
@@ -85,6 +86,7 @@ export function App() {
           invoice={quickPayInvoice}
           stay={data.stayById[quickPayInvoice.stay_id] || null}
           role={role}
+          settingsMap={data.settingsMap}
           onClose={() => setQuickPayInvoice(null)}
         />
       )}

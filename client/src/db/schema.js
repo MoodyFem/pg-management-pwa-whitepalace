@@ -71,6 +71,7 @@ export const SCHEMA_DDL_STATEMENTS = [
     bed_label TEXT NOT NULL,
     bed_index INTEGER NOT NULL,
     is_active INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'FREE',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     deleted_at TEXT
@@ -133,6 +134,8 @@ export const SCHEMA_DDL_STATEMENTS = [
     actual_checkout_date TEXT,
     billing_cycle_day INTEGER NOT NULL DEFAULT 1,
     prorata_divisor_mode TEXT DEFAULT 'STANDARD_30',
+    grace_until_date TEXT,
+    grace_notes TEXT DEFAULT '',
     monthly_rent REAL NOT NULL DEFAULT 0,
     daily_rate REAL NOT NULL DEFAULT 400,
     number_of_days INTEGER NOT NULL DEFAULT 0,
@@ -259,7 +262,7 @@ export const TABLE_COLUMNS = {
     'sharing_capacity', 'rent_1_sharing', 'rent_2_sharing', 'rent_3_sharing', 'rent_4_sharing',
     'assigned_staff_name', 'assets_notes', 'sort_order', 'created_at', 'updated_at', 'deleted_at'
   ],
-  beds: ['id', 'unit_id', 'bed_label', 'bed_index', 'is_active', 'created_at', 'updated_at', 'deleted_at'],
+  beds: ['id', 'unit_id', 'bed_label', 'bed_index', 'is_active', 'status', 'created_at', 'updated_at', 'deleted_at'],
   tenants: [
     'id', 'full_name', 'phone', 'email', 'emergency_contact', 'id_proof_type',
     'id_proof_number', 'occupation', 'permanent_address', 'notes', 'created_at', 'updated_at', 'deleted_at'
@@ -274,7 +277,7 @@ export const TABLE_COLUMNS = {
   stays: [
     'id', 'tenant_id', 'booking_id', 'building_id', 'floor_id', 'unit_id', 'bed_id',
     'stay_type', 'status', 'check_in_date', 'expected_checkout_date', 'actual_checkout_date',
-    'billing_cycle_day', 'prorata_divisor_mode', 'monthly_rent', 'daily_rate', 'number_of_days',
+    'billing_cycle_day', 'prorata_divisor_mode', 'grace_until_date', 'grace_notes','monthly_rent', 'daily_rate', 'number_of_days',
     'security_deposit_expected', 'notes', 'created_at', 'updated_at', 'deleted_at'
   ],
   invoices: [
@@ -436,7 +439,8 @@ export function seedInitialPropertyData(db) {
       ['daily_rate_default', '400', 'Default daily stay tariff (INR)'],
       ['default_security_deposit', '10000', 'Suggested default security deposit (INR)'],
       ['admin_pin', '9999', 'Super Admin PIN passcode'],
-      ['staff_pin', '1234', 'Staff PIN passcode']
+      ['staff_pin', '1234', 'Staff PIN passcode'],
+      ['auto_whatsapp_receipt', '1', 'Auto-open WhatsApp receipt when payment is marked Paid (1/0)']
     ];
 
     for (const [key, value, desc] of defaultSettings) {

@@ -17,7 +17,6 @@ const ADMIN_ONLY_TABLES = new Set([
   'buildings',
   'floors',
   'units',
-  'beds',
   'promos',
   'settings'
 ]);
@@ -98,6 +97,13 @@ export function validateOperation(role, op, serverConfig) {
     };
   }
 
+  if (op.table_name === 'beds' && op.action !== 'UPDATE') {
+    return {
+      allowed: false,
+      reason: 'RBAC Denied: Staff can only update bed occupancy status.'
+    };
+  }
+
   if (
     STAFF_NO_DELETE_TABLES.has(op.table_name) &&
     (op.action === 'SOFT_DELETE' || payload.deleted_at != null)
@@ -119,6 +125,21 @@ export function validateOperation(role, op, serverConfig) {
       return {
         allowed: false,
         reason: 'RBAC Denied: Staff cannot manually override pro-rata amounts.'
+      };
+    }
+  }
+
+  if (op.table_name === 'stays') {
+    if (payload.status === 'VACATED') {
+      return {
+        allowed: false,
+        reason: 'RBAC Denied: Only Super Admin can vacate or mark a bed vacant.'
+      };
+    }
+    if (payload.grace_until_date != null && payload.grace_until_date !== '') {
+      return {
+        allowed: false,
+        reason: 'RBAC Denied: Only Super Admin can set or extend a grace period.'
       };
     }
   }

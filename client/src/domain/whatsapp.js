@@ -94,6 +94,21 @@ export function buildDepositWhatsAppText({
   return lines.join('\n');
 }
 
+export function buildPaidConfirmationWhatsAppText({
+  pgName = 'White Palace Executive Ladies PG',
+  tenantName,
+  amountPaid,
+  roomNo,
+  bedLabel,
+  periodLabel,
+  invoiceId
+}) {
+  const shortReceipt = String(invoiceId || '').slice(0, 8).toUpperCase();
+  return `Thank you, ${tenantName}! Your rent payment of ${formatINR(
+    amountPaid
+  )} for Room ${roomNo} (${bedLabel}) at ${pgName} for ${periodLabel} is confirmed. Receipt #${shortReceipt}.`;
+}
+
 export function openWhatsAppShare({ phone, message }) {
   const cleanPhone = String(phone || '').replace(/\D/g, '');
   const targetPhone =

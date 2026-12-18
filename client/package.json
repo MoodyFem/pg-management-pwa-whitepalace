@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
+    "pg-management-pwa": "file:..",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "sql.js": "^1.12.0"

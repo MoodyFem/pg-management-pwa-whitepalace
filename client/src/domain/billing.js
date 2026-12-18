@@ -2,6 +2,7 @@ import { deterministicUUID } from '../db/uuid.js';
 import {
   addDaysISO,
   diffDaysInclusive,
+  diffDaysExclusive,
   formatDateDisplay,
   formatINR,
   formatShortDate,
@@ -55,7 +56,7 @@ export function computeInvoiceAmounts({
   const balance = Math.max(0, netPayable - paid);
   return { netPayable, balance };
 }
-
+/*
 export function resolveInvoiceStatus({ netPayable, amountPaid, dueDate, today = todayISO() }) {
   const net = Number(netPayable || 0);
   const paid = Number(amountPaid || 0);
@@ -64,7 +65,38 @@ export function resolveInvoiceStatus({ netPayable, amountPaid, dueDate, today = 
   if (dueDate && dueDate < today) return 'OVERDUE';
   return 'PENDING';
 }
+*/
+/**
+ * Resolves invoice status with upcoming window & grace period awareness:
+ * - Paid -> PAID
+ * - Partial -> PARTIAL
+ * - > 6 days away -> SCHEDULED
+ * - 1–6 days away -> DUE_SOON
+ * - Today -> DUE_TODAY
+ * - Past due date (and past graceUntilDate if set) -> OVERDUE
+ */
+export function resolveInvoiceStatus({
+  netPayable,
+  amountPaid,
+  dueDate,
+  graceUntilDate = null,
+  today = todayISO()
+}) {
+  const net = Number(netPayable || 0);
+  const paid = Number(amountPaid || 0);
+  if (paid >= net && net >= 0) return 'PAID';
+  if (paid > 0 && paid < net) return 'PARTIAL';
 
+  if (dueDate) {
+    const daysUntilDue = diffDaysExclusive(today, dueDate);
+    if (daysUntilDue > 6) return 'SCHEDULED';
+    if (daysUntilDue >= 1) return 'DUE_SOON';
+    if (daysUntilDue === 0) return 'DUE_TODAY';
+    if (graceUntilDate && today <= graceUntilDate) return 'DUE_TODAY';
+    return 'OVERDUE';
+  }
+  return 'SCHEDULED';
+}
 export function buildDailyStayFormula({ checkInDate, checkOutDate, numberOfDays, dailyRate }) {
   const total = Math.round(Number(numberOfDays) * Number(dailyRate));
   return `Daily Stay (${formatShortDate(checkInDate)} – ${formatShortDate(
