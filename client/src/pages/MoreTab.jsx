@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Building2,
+  ClipboardList,
   HardDrive,
   KeyRound,
   RefreshCw,
@@ -10,34 +11,48 @@ import { PromosPanel } from '../components/PromosPanel.jsx';
 import { SettingsBackupPanel } from '../components/SettingsBackupPanel.jsx';
 import { PropertyAdminPanel } from '../components/PropertyAdminPanel.jsx';
 import { syncEngine } from '../sync/syncEngine.js';
+import { dbClient } from '../db/dbClient.js';
+import { formatDateDisplay, formatINR } from '../domain/formatters.js';
 
 /**
- * More hub routing to Settings & SQLite Backups, Sync Diagnostics,
- * and Admin-only Promos & Multi-Building / Schema DDL tools.
+ * More hub routing to Settings & SQLite Backups, 6-Month Vacated/Evicted Exit Log,
+ * Sync Diagnostics, and Admin-only Promos & Multi-Building / Schema DDL tools.
  * @param {object} props
- * @param {object} props.data
- * @param {object} props.syncState
- * @param {'ADMIN'|'STAFF'} props.role
- * @param {Function} props.onOpenPinModal
  */
 export function MoreTab({ data, syncState, role, onOpenPinModal }) {
   const isAdmin = role === 'ADMIN';
   const [section, setSection] = useState('SETTINGS');
+  const [vacateLogs, setVacateLogs] = useState([]);
+  const [exitFilter, setExitFilter] = useState('ALL');
 
-  // Ensure Staff cannot remain on an Admin-only sub-section after switching PIN
   const activeSection =
     !isAdmin && (section === 'PROMOS' || section === 'PROPERTY') ? 'SETTINGS' : section;
 
+  useEffect(() => {
+    if (activeSection !== 'EXIT_LOG') return;
+    dbClient
+      .query(
+        'SELECT * FROM vacate_logs WHERE deleted_at IS NULL ORDER BY vacated_date DESC, created_at DESC'
+      )
+      .then((rows) => setVacateLogs(rows || []))
+      .catch(() => setVacateLogs([]));
+  }, [activeSection, data.stays]);
+
   const menuTabs = [
     { id: 'SETTINGS', label: 'Settings', icon: HardDrive },
+    { id: 'EXIT_LOG', label: 'Exit Log', icon: ClipboardList },
     ...(isAdmin ? [{ id: 'PROMOS', label: 'Promos', icon: Tag }] : []),
     ...(isAdmin ? [{ id: 'PROPERTY', label: 'Property', icon: Building2 }] : []),
     { id: 'SYNC', label: 'Sync', icon: RefreshCw }
   ];
 
+  const filteredLogs = vacateLogs.filter((log) =>
+    exitFilter === 'ALL' ? true : String(log.exit_type || '').toUpperCase() === exitFilter
+  );
+
   return (
     <div className="space-y-4">
-      <div className="flex gap-1.5 overflow-x-auto rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
+      <div className="flex gap-1 overflow-x-auto rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
         {menuTabs.map((t) => {
           const Icon = t.icon;
           const active = activeSection === t.id;
@@ -46,7 +61,7 @@ export function MoreTab({ data, syncState, role, onOpenPinModal }) {
               key={t.id}
               type="button"
               onClick={() => setSection(t.id)}
-              className={`tap-target flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition ${
+              className={`tap-target flex shrink-0 flex-1 items-center justify-center gap-1 rounded-lg px-2.5 text-xs font-bold transition ${
                 active ? 'bg-teal-700 text-white' : 'text-slate-600'
               }`}
             >
@@ -59,6 +74,88 @@ export function MoreTab({ data, syncState, role, onOpenPinModal }) {
 
       {activeSection === 'SETTINGS' && (
         <SettingsBackupPanel data={data} syncState={syncState} role={role} />
+      )}
+
+      {activeSection === 'EXIT_LOG' && (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-extrabold text-slate-900">
+                Vacated / Evicted Log (6 Months)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Auto-purged after 180 days • KYC photos scrubbed on exit
+              </p>
+            </div>
+          </div>
+
+          <div className="flex gap-1.5 rounded-xl border border-slate-200 bg-white p-1">
+            {['ALL', 'VACATED', 'EVICTED'].map((f) => (
+              <button
+                key={f}
+                type="button"
+                onClick={() => setExitFilter(f)}
+                className={`tap-target flex-1 rounded-lg text-xs font-bold ${
+                  exitFilter === f ? 'bg-slate-900 text-white' : 'text-slate-600'
+                }`}
+              >
+                {f === 'ALL' ? `All (${vacateLogs.length})` : f}
+              </button>
+            ))}
+          </div>
+
+          {filteredLogs.length === 0 ? (
+            <div className="pg-card border-dashed text-center text-xs text-slate-500">
+              No vacated or evicted records in the last 6 months.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {filteredLogs.map((log) => {
+                const isEvicted = String(log.exit_type || '').toUpperCase() === 'EVICTED';
+                return (
+                  <div key={log.id} className="pg-card space-y-1.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-sm font-bold text-slate-900">
+                            {log.tenant_name}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              isEvicted
+                                ? 'bg-rose-100 text-rose-700'
+                                : 'bg-teal-100 text-teal-800'
+                            }`}
+                          >
+                            {log.exit_type}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600">
+                          {log.unit_name} • {log.bed_label} • {log.phone}
+                        </p>
+                      </div>
+                      <div className="text-right text-[11px]">
+                        <p className="font-semibold text-slate-800">
+                          Out {formatDateDisplay(log.vacated_date)}
+                        </p>
+                        {Number(log.deposit_refunded) > 0 && (
+                          <p className="text-emerald-700">
+                            Refunded {formatINR(log.deposit_refunded)}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Stay: {formatDateDisplay(log.check_in_date)} →{' '}
+                      {formatDateDisplay(log.vacated_date)}
+                      {log.reason ? ` • Reason: ${log.reason}` : ''}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       )}
 
       {activeSection === 'PROMOS' && isAdmin && <PromosPanel data={data} role={role} />}

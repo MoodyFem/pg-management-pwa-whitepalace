@@ -20,21 +20,31 @@ const STATUS_BADGE = {
   PAID: { label: 'Paid', cls: 'bg-emerald-100 text-emerald-800' }
 };
 
+function formatRoomAndBed(unit, bed) {
+  const rawUnit = unit?.name || (unit?.unit_number ? `Room ${unit.unit_number}` : 'Room');
+  const roomLabel = /^room\b/i.test(rawUnit) ? rawUnit : `Room ${rawUnit}`;
+  const rawBed = bed?.bed_label || 'Bed';
+  const bedLabel = /^bed\b/i.test(rawBed) ? rawBed : `Bed ${rawBed}`;
+  return `${roomLabel} • ${bedLabel}`;
+}
+
 /**
  * Due-date and daily-checkout centric Dashboard.
- * Hides "Total Due" KPI from Staff and expands Vacant Beds to full width for Staff.
+ * Includes Admin Monthly Collection Progress Bar + Occupancy %,
+ * Notice Period Vacancy Forecast, Staff-masked Total Due, and accurate Room • Bed labels.
  * @param {object} props
  */
 export function DashboardTab({ data, role, onNavigateTab, onQuickPayInvoice }) {
   const isAdmin = role === 'ADMIN';
   const today = todayISO();
+  const currentMonthPrefix = today.slice(0, 7);
   const { stats, enrichedInvoices, stays, bookings, tenantById, unitById, bedById, settingsMap } =
     data;
 
   const dueInvoices = useMemo(
     () =>
       enrichedInvoices
-        .filter((inv) => inv.computedStatus !== 'PAID' && inv.status !== 'VOID')
+        .filter((inv) => inv.balance > 0 && inv.status !== 'VOID')
         .sort((a, b) => a.due_date.localeCompare(b.due_date)),
     [enrichedInvoices]
   );
@@ -43,6 +53,44 @@ export function DashboardTab({ data, role, onNavigateTab, onQuickPayInvoice }) {
     () => dueInvoices.reduce((acc, inv) => acc + inv.balance, 0),
     [dueInvoices]
   );
+
+  const collectionStats = useMemo(() => {
+    const monthInvoices = enrichedInvoices.filter(
+      (inv) =>
+        inv.status !== 'VOID' &&
+        (String(inv.due_date || '').startsWith(currentMonthPrefix) ||
+          String(inv.period_start || '').startsWith(currentMonthPrefix))
+    );
+    const expected = monthInvoices.reduce((acc, inv) => acc + Number(inv.net_payable || 0), 0);
+    const collected = monthInvoices.reduce(
+      (acc, inv) => acc + Math.min(Number(inv.net_payable || 0), Number(inv.amount_paid || 0)),
+      0
+    );
+    const collectionPct = expected > 0 ? Math.min(100, Math.round((collected / expected) * 100)) : 0;
+    const occupiedBeds = Math.max(0, stats.totalActiveBeds - stats.vacantBedsCount);
+    const occupancyPct =
+      stats.totalActiveBeds > 0 ? Math.round((occupiedBeds / stats.totalActiveBeds) * 100) : 0;
+
+    return { expected, collected, collectionPct, occupiedBeds, occupancyPct };
+  }, [enrichedInvoices, currentMonthPrefix, stats.totalActiveBeds, stats.vacantBedsCount]);
+
+  const noticeForecast = useMemo(() => {
+    return stays
+      .filter(
+        (s) =>
+          String(s.status || '').toUpperCase() === 'ACTIVE' &&
+          ((s.stay_type === 'MONTHLY' && s.expected_checkout_date) ||
+            (s.grace_until_date && s.grace_until_date >= today))
+      )
+      .map((s) => ({
+        ...s,
+        forecastDate: s.expected_checkout_date || s.grace_until_date,
+        tenant: tenantById[s.tenant_id],
+        unit: unitById[s.unit_id],
+        bed: bedById[s.bed_id]
+      }))
+      .sort((a, b) => String(a.forecastDate || '').localeCompare(String(b.forecastDate || '')));
+  }, [stays, today, tenantById, unitById, bedById]);
 
   const dailyCheckoutsToday = useMemo(
     () =>
@@ -119,6 +167,63 @@ export function DashboardTab({ data, role, onNavigateTab, onQuickPayInvoice }) {
         )}
       </div>
 
+      {/* Admin-only Monthly Collection & Occupancy Progress Bar */}
+      {isAdmin && (
+        <section className="pg-card space-y-2.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-bold text-slate-900">Monthly Collection Progress</span>
+            <span className="font-extrabold text-teal-800">
+              {collectionStats.collectionPct}% Collected
+            </span>
+          </div>
+          <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+            <div
+              className="h-full rounded-full bg-teal-600 transition-all"
+              style={{ width: `${collectionStats.collectionPct}%` }}
+            />
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-slate-600">
+            <span>
+              Collected <strong>{formatINR(collectionStats.collected)}</strong> of{' '}
+              {formatINR(collectionStats.expected)}
+            </span>
+            <span className="rounded-full bg-slate-100 px-2 py-0.5 font-bold text-slate-700">
+              Occupancy {collectionStats.occupancyPct}%
+            </span>
+          </div>
+        </section>
+      )}
+
+      {/* Notice Period / Grace Vacancy Forecast */}
+      {noticeForecast.length > 0 && (
+        <section className="pg-card">
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+              <Clock className="h-4 w-4 text-amber-600" /> Notice / Grace Vacancy Forecast
+            </h2>
+            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-900">
+              {noticeForecast.length}
+            </span>
+          </div>
+          <div className="space-y-1.5">
+            {noticeForecast.map((s) => (
+              <div
+                key={s.id}
+                className="flex items-center justify-between rounded-xl border border-amber-200 bg-amber-50/60 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <p className="truncate font-bold text-slate-900">{s.tenant?.full_name}</p>
+                  <p className="text-[11px] text-slate-600">{formatRoomAndBed(s.unit, s.bed)}</p>
+                </div>
+                <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                  Vacating {formatShortDate(s.forecastDate)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       <section className="pg-card">
         <div className="mb-2.5 flex items-center justify-between">
           <h2 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
@@ -144,7 +249,7 @@ export function DashboardTab({ data, role, onNavigateTab, onQuickPayInvoice }) {
                     {s.tenant?.full_name || 'Guest'}
                   </p>
                   <p className="text-[11px] text-slate-600">
-                    {s.unit?.name} • {s.bed?.bed_label} • Due{' '}
+                    {formatRoomAndBed(s.unit, s.bed)} • Due{' '}
                     {formatShortDate(s.expected_checkout_date)}
                   </p>
                 </div>
@@ -181,7 +286,9 @@ export function DashboardTab({ data, role, onNavigateTab, onQuickPayInvoice }) {
         ) : (
           <div className="space-y-2.5">
             {dueInvoices.slice(0, 6).map((inv) => {
-              const badge = STATUS_BADGE[inv.computedStatus] || STATUS_BADGE.SCHEDULED;
+              const isPartial = Number(inv.amount_paid || 0) > 0 && Number(inv.balance || 0) > 0;
+              const badge =
+                STATUS_BADGE[isPartial ? 'PARTIAL' : inv.computedStatus] || STATUS_BADGE.SCHEDULED;
               const isOverdue = inv.computedStatus === 'OVERDUE';
               return (
                 <div
@@ -276,7 +383,7 @@ export function DashboardTab({ data, role, onNavigateTab, onQuickPayInvoice }) {
                 <div className="min-w-0">
                   <p className="truncate font-bold text-slate-900">{bk.tenant?.full_name}</p>
                   <p className="text-[11px] text-slate-600">
-                    {bk.unit?.name} ({bk.bed?.bed_label}) •{' '}
+                    {formatRoomAndBed(bk.unit, bk.bed)} •{' '}
                     {formatShortDate(bk.expected_checkin_date)}
                   </p>
                 </div>

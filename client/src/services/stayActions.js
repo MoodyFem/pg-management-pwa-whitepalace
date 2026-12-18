@@ -11,28 +11,49 @@ import {
   resolveInvoiceStatus,
   validatePromoForInvoice
 } from '../domain/billing.js';
-import { diffDaysExclusive, todayISO } from '../domain/formatters.js';
+import { diffDaysExclusive, formatINR, todayISO } from '../domain/formatters.js';
 import { previewCheckInMonthlyBill, previewMidCycleVacateBill } from '../domain/prorata.js';
+import { buildInvoiceWhatsAppText } from '../domain/whatsapp.js';
+
+function buildWhatsAppUrl(phone, message) {
+  const cleanPhone = String(phone || '').replace(/\D/g, '');
+  const targetPhone =
+    cleanPhone.length === 10
+      ? `91${cleanPhone}`
+      : cleanPhone.length >= 11
+      ? cleanPhone
+      : '';
+  const encoded = encodeURIComponent(message || '');
+  return targetPhone
+    ? `https://wa.me/${targetPhone}?text=${encoded}`
+    : `https://wa.me/?text=${encoded}`;
+}
 
 /**
- * Inserts a new tenant or updates an existing tenant record in SQLite.
+ * Inserts a new tenant or updates an existing tenant record in SQLite,
+ * including normalized ID fields and compressed KYC soft-copy blobs.
  * @param {object} params
- * @param {string|null} [params.existingTenantId]
- * @param {object} params.tenantData
- * @param {'ADMIN'|'STAFF'} params.role
  * @returns {Promise<object>}
  */
 export async function createOrUpdateTenant({ existingTenantId, tenantData, role }) {
+  const normalizedData = {
+    ...tenantData,
+    id_type: tenantData.id_type || tenantData.id_proof_type || 'AADHAAR_VID',
+    id_number: tenantData.id_number ?? tenantData.id_proof_number ?? '',
+    id_proof_type: tenantData.id_proof_type || tenantData.id_type || 'Aadhaar',
+    id_proof_number: tenantData.id_proof_number ?? tenantData.id_number ?? ''
+  };
+
   if (existingTenantId) {
     const [updated] = await dbClient.mutate(
-      { table: 'tenants', action: 'UPDATE', id: existingTenantId, patch: tenantData },
+      { table: 'tenants', action: 'UPDATE', id: existingTenantId, patch: normalizedData },
       role
     );
     return updated;
   }
 
   const [created] = await dbClient.mutate(
-    { table: 'tenants', action: 'INSERT', record: { id: generateUUID(), ...tenantData } },
+    { table: 'tenants', action: 'INSERT', record: { id: generateUUID(), ...normalizedData } },
     role
   );
   return created;
@@ -40,9 +61,9 @@ export async function createOrUpdateTenant({ existingTenantId, tenantData, role 
 
 /**
  * Allocates a Monthly Tenant to a free bed with transparent pro-rata billing,
- * atomic bed status update, optional security deposit, and Admin-only promo/override support.
+ * atomic bed status update, explicit deposit balance tracking, and receipt metadata.
  * @param {object} params
- * @returns {Promise<{stayId: string, invoiceId: string, tenantId: string}>}
+ * @returns {Promise<object>}
  */
 export async function allocateMonthlyTenant({
   role,
@@ -58,6 +79,7 @@ export async function allocateMonthlyTenant({
   rentPaidNow = 0,
   paymentMode = 'UPI',
   transactionRef = '',
+  screenshotData = '',
   divisorMode = 'STANDARD_30',
   promo = null,
   overriddenProRataAmount = null,
@@ -66,6 +88,7 @@ export async function allocateMonthlyTenant({
   addonsDescription = '',
   bookingId = null,
   notes = '',
+  pgName = 'White Palace Executive Ladies PG',
   activeStay = null,
   reservedBookings = []
 }) {
@@ -142,6 +165,36 @@ export async function allocateMonthlyTenant({
   const stayId = generateUUID();
   const invoiceId = generateUUID();
   const depositId = generateUUID();
+  const paidOn = todayISO();
+
+  const invoiceRecord = {
+    id: invoiceId,
+    stay_id: stayId,
+    tenant_id: finalTenant.id,
+    unit_id: unit.id,
+    bed_id: bed.id,
+    invoice_type: preview.invoiceType,
+    period_start: preview.periodStart,
+    period_end: preview.periodEnd,
+    due_date: preview.dueDate,
+    total_days: preview.totalDays,
+    base_monthly_rent: Number(monthlyRent),
+    daily_rate_used: preview.dailyRateUsed,
+    divisor_mode: preview.divisorMode,
+    divisor_days: preview.divisorDays,
+    base_amount: baseAmount,
+    addons_amount: Number(addonsAmount || 0),
+    addons_description: addonsDescription || '',
+    promo_id: appliedPromo ? appliedPromo.id : null,
+    promo_code: appliedPromo ? appliedPromo.code : null,
+    discount_amount: discountAmount,
+    net_payable: netPayable,
+    amount_paid: paidRent,
+    status: invoiceStatus,
+    formula_breakdown: formulaText,
+    is_prorata_overridden: isOverridden ? 1 : 0,
+    override_reason: isOverridden ? overrideReason : ''
+  };
 
   const mutations = [
     {
@@ -180,34 +233,7 @@ export async function allocateMonthlyTenant({
     {
       table: 'invoices',
       action: 'INSERT',
-      record: {
-        id: invoiceId,
-        stay_id: stayId,
-        tenant_id: finalTenant.id,
-        unit_id: unit.id,
-        bed_id: bed.id,
-        invoice_type: preview.invoiceType,
-        period_start: preview.periodStart,
-        period_end: preview.periodEnd,
-        due_date: preview.dueDate,
-        total_days: preview.totalDays,
-        base_monthly_rent: Number(monthlyRent),
-        daily_rate_used: preview.dailyRateUsed,
-        divisor_mode: preview.divisorMode,
-        divisor_days: preview.divisorDays,
-        base_amount: baseAmount,
-        addons_amount: Number(addonsAmount || 0),
-        addons_description: addonsDescription || '',
-        promo_id: appliedPromo ? appliedPromo.id : null,
-        promo_code: appliedPromo ? appliedPromo.code : null,
-        discount_amount: discountAmount,
-        net_payable: netPayable,
-        amount_paid: paidRent,
-        status: invoiceStatus,
-        formula_breakdown: formulaText,
-        is_prorata_overridden: isOverridden ? 1 : 0,
-        override_reason: isOverridden ? overrideReason : ''
-      }
+      record: invoiceRecord
     }
   ];
 
@@ -222,27 +248,31 @@ export async function allocateMonthlyTenant({
 
   const depExpected = Math.max(0, Number(securityDepositExpected || 0));
   const depPaid = Math.max(0, Number(securityDepositPaidNow || 0));
+  const depositBalance = Math.max(0, depExpected - depPaid);
+  let depositRecord = null;
+
   if (depExpected > 0 || depPaid > 0) {
+    depositRecord = {
+      id: depositId,
+      stay_id: stayId,
+      tenant_id: finalTenant.id,
+      deposit_type: 'SECURITY_DEPOSIT',
+      expected_amount: depExpected,
+      paid_amount: depPaid,
+      deduction_amount: 0,
+      deduction_reason: '',
+      refunded_amount: 0,
+      refund_status: 'HELD',
+      refund_approved_by_admin: 0,
+      refund_date: null,
+      refund_mode: '',
+      refund_reference: '',
+      notes: depositBalance > 0 ? `Deposit Pending: ${formatINR(depositBalance)}` : 'Deposit Paid in Full'
+    };
     mutations.push({
       table: 'deposits',
       action: 'INSERT',
-      record: {
-        id: depositId,
-        stay_id: stayId,
-        tenant_id: finalTenant.id,
-        deposit_type: 'SECURITY_DEPOSIT',
-        expected_amount: depExpected,
-        paid_amount: depPaid,
-        deduction_amount: 0,
-        deduction_reason: '',
-        refunded_amount: 0,
-        refund_status: 'HELD',
-        refund_approved_by_admin: 0,
-        refund_date: null,
-        refund_mode: '',
-        refund_reference: '',
-        notes: ''
-      }
+      record: depositRecord
     });
   }
 
@@ -261,7 +291,9 @@ export async function allocateMonthlyTenant({
         amount: paidRent,
         payment_mode: paymentMode,
         transaction_ref: transactionRef,
-        payment_date: todayISO(),
+        payment_date: paidOn,
+        paid_on: paidOn,
+        screenshot_data: screenshotData,
         recorded_by_role: role,
         notes: 'Initial rent payment at check-in'
       }
@@ -283,7 +315,9 @@ export async function allocateMonthlyTenant({
         amount: depPaid,
         payment_mode: paymentMode,
         transaction_ref: transactionRef,
-        payment_date: todayISO(),
+        payment_date: paidOn,
+        paid_on: paidOn,
+        screenshot_data: screenshotData,
         recorded_by_role: role,
         notes: 'Security deposit collected at check-in'
       }
@@ -300,13 +334,32 @@ export async function allocateMonthlyTenant({
   }
 
   await dbClient.mutate(mutations, role);
-  return { stayId, invoiceId, tenantId: finalTenant.id };
+
+  const receiptText = buildInvoiceWhatsAppText({
+    pgName,
+    tenantName: finalTenant.full_name,
+    roomLabel: unit.name,
+    bedLabel: bed.bed_label,
+    invoice: invoiceRecord,
+    deposit: depositRecord
+  });
+
+  return {
+    stayId,
+    invoiceId,
+    tenantId: finalTenant.id,
+    depositExpected: depExpected,
+    depositPaid: depPaid,
+    depositBalance,
+    receiptText,
+    whatsappUrl: buildWhatsAppUrl(finalTenant.phone, receiptText)
+  };
 }
 
 /**
  * Allocates a Daily / Short-Stay Guest to a currently free bed, atomically updating bed status.
  * @param {object} params
- * @returns {Promise<{stayId: string, invoiceId: string, tenantId: string}>}
+ * @returns {Promise<object>}
  */
 export async function allocateDailyStay({
   role,
@@ -324,8 +377,10 @@ export async function allocateDailyStay({
   rentPaidNow = 0,
   paymentMode = 'UPI',
   transactionRef = '',
+  screenshotData = '',
   bookingId = null,
   notes = '',
+  pgName = 'White Palace Executive Ladies PG',
   activeStay = null,
   reservedBookings = []
 }) {
@@ -375,6 +430,36 @@ export async function allocateDailyStay({
   const stayId = generateUUID();
   const invoiceId = generateUUID();
   const depositId = generateUUID();
+  const paidOn = todayISO();
+
+  const invoiceRecord = {
+    id: invoiceId,
+    stay_id: stayId,
+    tenant_id: finalTenant.id,
+    unit_id: unit.id,
+    bed_id: bed.id,
+    invoice_type: 'DAILY_STAY',
+    period_start: checkInDate,
+    period_end: expectedCheckoutDate,
+    due_date: checkInDate,
+    total_days: numberOfDays,
+    base_monthly_rent: 0,
+    daily_rate_used: rate,
+    divisor_mode: 'DAILY',
+    divisor_days: 1,
+    base_amount: totalAmount,
+    addons_amount: 0,
+    addons_description: '',
+    promo_id: null,
+    promo_code: null,
+    discount_amount: 0,
+    net_payable: totalAmount,
+    amount_paid: paidRent,
+    status,
+    formula_breakdown: formula,
+    is_prorata_overridden: 0,
+    override_reason: ''
+  };
 
   const mutations = [
     {
@@ -413,60 +498,37 @@ export async function allocateDailyStay({
     {
       table: 'invoices',
       action: 'INSERT',
-      record: {
-        id: invoiceId,
-        stay_id: stayId,
-        tenant_id: finalTenant.id,
-        unit_id: unit.id,
-        bed_id: bed.id,
-        invoice_type: 'DAILY_STAY',
-        period_start: checkInDate,
-        period_end: expectedCheckoutDate,
-        due_date: checkInDate,
-        total_days: numberOfDays,
-        base_monthly_rent: 0,
-        daily_rate_used: rate,
-        divisor_mode: 'DAILY',
-        divisor_days: 1,
-        base_amount: totalAmount,
-        addons_amount: 0,
-        addons_description: '',
-        promo_id: null,
-        promo_code: null,
-        discount_amount: 0,
-        net_payable: totalAmount,
-        amount_paid: paidRent,
-        status,
-        formula_breakdown: formula,
-        is_prorata_overridden: 0,
-        override_reason: ''
-      }
+      record: invoiceRecord
     }
   ];
 
   const depExpected = Math.max(0, Number(keyDepositExpected || 0));
   const depPaid = Math.max(0, Number(keyDepositPaidNow || 0));
+  const depositBalance = Math.max(0, depExpected - depPaid);
+  let depositRecord = null;
+
   if (depExpected > 0 || depPaid > 0) {
+    depositRecord = {
+      id: depositId,
+      stay_id: stayId,
+      tenant_id: finalTenant.id,
+      deposit_type: 'DAILY_KEY_DEPOSIT',
+      expected_amount: depExpected,
+      paid_amount: depPaid,
+      deduction_amount: 0,
+      deduction_reason: '',
+      refunded_amount: 0,
+      refund_status: 'HELD',
+      refund_approved_by_admin: 0,
+      refund_date: null,
+      refund_mode: '',
+      refund_reference: '',
+      notes: 'Key / Linen refundable deposit'
+    };
     mutations.push({
       table: 'deposits',
       action: 'INSERT',
-      record: {
-        id: depositId,
-        stay_id: stayId,
-        tenant_id: finalTenant.id,
-        deposit_type: 'DAILY_KEY_DEPOSIT',
-        expected_amount: depExpected,
-        paid_amount: depPaid,
-        deduction_amount: 0,
-        deduction_reason: '',
-        refunded_amount: 0,
-        refund_status: 'HELD',
-        refund_approved_by_admin: 0,
-        refund_date: null,
-        refund_mode: '',
-        refund_reference: '',
-        notes: 'Key / Linen refundable deposit'
-      }
+      record: depositRecord
     });
   }
 
@@ -485,7 +547,9 @@ export async function allocateDailyStay({
         amount: paidRent,
         payment_mode: paymentMode,
         transaction_ref: transactionRef,
-        payment_date: todayISO(),
+        payment_date: paidOn,
+        paid_on: paidOn,
+        screenshot_data: screenshotData,
         recorded_by_role: role,
         notes: 'Daily stay payment at check-in'
       }
@@ -507,7 +571,9 @@ export async function allocateDailyStay({
         amount: depPaid,
         payment_mode: paymentMode,
         transaction_ref: transactionRef,
-        payment_date: todayISO(),
+        payment_date: paidOn,
+        paid_on: paidOn,
+        screenshot_data: screenshotData,
         recorded_by_role: role,
         notes: 'Key/Linen deposit at daily check-in'
       }
@@ -524,7 +590,26 @@ export async function allocateDailyStay({
   }
 
   await dbClient.mutate(mutations, role);
-  return { stayId, invoiceId, tenantId: finalTenant.id };
+
+  const receiptText = buildInvoiceWhatsAppText({
+    pgName,
+    tenantName: finalTenant.full_name,
+    roomLabel: unit.name,
+    bedLabel: bed.bed_label,
+    invoice: invoiceRecord,
+    deposit: depositRecord
+  });
+
+  return {
+    stayId,
+    invoiceId,
+    tenantId: finalTenant.id,
+    depositExpected: depExpected,
+    depositPaid: depPaid,
+    depositBalance,
+    receiptText,
+    whatsappUrl: buildWhatsAppUrl(finalTenant.phone, receiptText)
+  };
 }
 
 /**
@@ -607,14 +692,28 @@ export async function extendDailyStay({
 }
 
 /**
- * Admin-only: Marks an active Daily Stay as vacated/checked-out and frees the bed.
+ * Admin-only: Marks an active Daily Stay as vacated/evicted, frees the bed,
+ * inserts a 6-month vacate_logs entry, and optionally scrubs KYC image blobs.
  * @param {object} params
  * @returns {Promise<void>}
  */
-export async function checkoutDailyStay({ role, stay, bed, checkoutDate = todayISO() }) {
+export async function checkoutDailyStay({
+  role,
+  stay,
+  bed,
+  unit = null,
+  tenant = null,
+  checkoutDate = todayISO(),
+  exitType = 'VACATED',
+  exitReason = '',
+  refundedAmount = 0,
+  scrubKycBlobs = true
+}) {
   if (role !== 'ADMIN') {
     throw new Error('RBAC Denied: Only Super Admin can mark a bed vacant.');
   }
+
+  const normalizedExit = exitType === 'EVICTED' ? 'EVICTED' : 'VACATED';
 
   const mutations = [
     {
@@ -625,6 +724,22 @@ export async function checkoutDailyStay({ role, stay, bed, checkoutDate = todayI
         status: 'VACATED',
         actual_checkout_date: checkoutDate,
         grace_until_date: null
+      }
+    },
+    {
+      table: 'vacate_logs',
+      action: 'INSERT',
+      record: {
+        id: generateUUID(),
+        tenant_name: tenant?.full_name || stay.tenant_name || 'Guest',
+        phone: tenant?.phone || stay.tenant_phone || '',
+        unit_name: unit?.name || '',
+        bed_label: bed?.bed_label || '',
+        check_in_date: stay.check_in_date,
+        vacated_date: checkoutDate,
+        exit_type: normalizedExit,
+        reason: exitReason.trim(),
+        deposit_refunded: Number(refundedAmount || 0)
       }
     }
   ];
@@ -639,13 +754,27 @@ export async function checkoutDailyStay({ role, stay, bed, checkoutDate = todayI
     });
   }
 
+  if (scrubKycBlobs && stay.tenant_id) {
+    mutations.push({
+      table: 'tenants',
+      action: 'UPDATE',
+      id: stay.tenant_id,
+      patch: {
+        photo_data: '',
+        id_front_data: '',
+        id_back_data: '',
+        reg_form_data: ''
+      }
+    });
+  }
+
   await dbClient.mutate(mutations, role);
 }
 
 /**
  * Seamlessly transitions an active Daily Stay guest into a Monthly Tenant on the same bed.
  * @param {object} params
- * @returns {Promise<{newStayId: string, invoiceId: string}>}
+ * @returns {Promise<{newStayId: string, invoiceId: string, depositBalance: number}>}
  */
 export async function convertDailyGuestToMonthly({
   role,
@@ -656,6 +785,7 @@ export async function convertDailyGuestToMonthly({
   billingCycleDay,
   monthlyRent,
   securityDepositExpected = 0,
+  securityDepositPaidNow = 0,
   divisorMode = 'STANDARD_30',
   reservedBookings = []
 }) {
@@ -673,6 +803,9 @@ export async function convertDailyGuestToMonthly({
 
   const newStayId = generateUUID();
   const invoiceId = generateUUID();
+  const depExpected = Math.max(0, Number(securityDepositExpected || 0));
+  const depPaid = Math.max(0, Number(securityDepositPaidNow || 0));
+  const depositBalance = Math.max(0, depExpected - depPaid);
 
   const mutations = [
     {
@@ -704,7 +837,7 @@ export async function convertDailyGuestToMonthly({
         monthly_rent: Number(monthlyRent),
         daily_rate: 0,
         number_of_days: 0,
-        security_deposit_expected: Number(securityDepositExpected || 0),
+        security_deposit_expected: depExpected,
         notes: `Converted from Daily Stay (${dailyStay.check_in_date})`
       }
     },
@@ -752,7 +885,7 @@ export async function convertDailyGuestToMonthly({
     }
   ];
 
-  if (Number(securityDepositExpected) > 0) {
+  if (depExpected > 0 || depPaid > 0) {
     mutations.push({
       table: 'deposits',
       action: 'INSERT',
@@ -761,8 +894,8 @@ export async function convertDailyGuestToMonthly({
         stay_id: newStayId,
         tenant_id: dailyStay.tenant_id,
         deposit_type: 'SECURITY_DEPOSIT',
-        expected_amount: Number(securityDepositExpected),
-        paid_amount: 0,
+        expected_amount: depExpected,
+        paid_amount: depPaid,
         deduction_amount: 0,
         deduction_reason: '',
         refunded_amount: 0,
@@ -777,12 +910,12 @@ export async function convertDailyGuestToMonthly({
   }
 
   await dbClient.mutate(mutations, role);
-  return { newStayId, invoiceId };
+  return { newStayId, invoiceId, depositBalance };
 }
 
 /**
- * Admin-only: Vacates an active Monthly Stay, frees the bed, optionally applies mid-cycle
- * pro-rata adjustment, and queues Security Deposit for refund.
+ * Admin-only: Vacates or evicts an active Monthly Stay, frees the bed, logs to vacate_logs,
+ * scrubs KYC image blobs, and optionally applies mid-cycle pro-rata adjustment.
  * @param {object} params
  * @returns {Promise<void>}
  */
@@ -792,6 +925,13 @@ export async function vacateMonthlyStay({
   vacateDate,
   latestInvoice,
   deposit,
+  tenant = null,
+  unit = null,
+  bed = null,
+  exitType = 'VACATED',
+  exitReason = '',
+  refundedAmount = 0,
+  scrubKycBlobs = true,
   divisorMode = 'STANDARD_30',
   deductionAmount = 0,
   deductionReason = '',
@@ -800,6 +940,8 @@ export async function vacateMonthlyStay({
   if (role !== 'ADMIN') {
     throw new Error('RBAC Denied: Only Super Admin can vacate or mark a bed vacant.');
   }
+
+  const normalizedExit = exitType === 'EVICTED' ? 'EVICTED' : 'VACATED';
 
   const mutations = [
     {
@@ -817,8 +959,38 @@ export async function vacateMonthlyStay({
       action: 'UPDATE',
       id: stay.bed_id,
       patch: { status: 'FREE' }
+    },
+    {
+      table: 'vacate_logs',
+      action: 'INSERT',
+      record: {
+        id: generateUUID(),
+        tenant_name: tenant?.full_name || stay.tenant_name || 'Resident',
+        phone: tenant?.phone || stay.tenant_phone || '',
+        unit_name: unit?.name || '',
+        bed_label: bed?.bed_label || '',
+        check_in_date: stay.check_in_date,
+        vacated_date: vacateDate,
+        exit_type: normalizedExit,
+        reason: exitReason.trim(),
+        deposit_refunded: Number(refundedAmount || 0)
+      }
     }
   ];
+
+  if (scrubKycBlobs && stay.tenant_id) {
+    mutations.push({
+      table: 'tenants',
+      action: 'UPDATE',
+      id: stay.tenant_id,
+      patch: {
+        photo_data: '',
+        id_front_data: '',
+        id_back_data: '',
+        reg_form_data: ''
+      }
+    });
+  }
 
   if (
     createMidCycleProrata &&
@@ -875,6 +1047,33 @@ export async function vacateMonthlyStay({
   }
 
   await dbClient.mutate(mutations, role);
+}
+
+/**
+ * Admin-only: Clears a tenant's KYC image blobs after backup export.
+ * @param {object} params
+ * @returns {Promise<void>}
+ */
+export async function scrubTenantKycBlobs({ role, tenantId }) {
+  if (role !== 'ADMIN') {
+    throw new Error('RBAC Denied: Only Super Admin can scrub tenant KYC blobs.');
+  }
+  await dbClient.mutate(
+    [
+      {
+        table: 'tenants',
+        action: 'UPDATE',
+        id: tenantId,
+        patch: {
+          photo_data: '',
+          id_front_data: '',
+          id_back_data: '',
+          reg_form_data: ''
+        }
+      }
+    ],
+    role
+  );
 }
 
 /**
@@ -987,4 +1186,32 @@ export async function setStayGracePeriodAdmin({
     ],
     role
   );
+}
+
+/**
+ * Admin-only: Soft-deletes a stay along with its linked invoices, deposits, and payments,
+ * and resets the bed status back to FREE.
+ * @param {object} params
+ * @returns {Promise<void>}
+ */
+export async function softDeleteStayCascadeAdmin({ role, stay }) {
+  if (role !== 'ADMIN') {
+    throw new Error('RBAC Denied: Only Super Admin can delete stay records.');
+  }
+
+  const [stayInvoices, stayDeposits, stayPayments] = await Promise.all([
+    dbClient.query('SELECT id FROM invoices WHERE stay_id = ? AND deleted_at IS NULL', [stay.id]),
+    dbClient.query('SELECT id FROM deposits WHERE stay_id = ? AND deleted_at IS NULL', [stay.id]),
+    dbClient.query('SELECT id FROM payments WHERE stay_id = ? AND deleted_at IS NULL', [stay.id])
+  ]);
+
+  const mutations = [
+    { table: 'stays', action: 'SOFT_DELETE', id: stay.id },
+    { table: 'beds', action: 'UPDATE', id: stay.bed_id, patch: { status: 'FREE' } },
+    ...stayInvoices.map((r) => ({ table: 'invoices', action: 'SOFT_DELETE', id: r.id })),
+    ...stayDeposits.map((r) => ({ table: 'deposits', action: 'SOFT_DELETE', id: r.id })),
+    ...stayPayments.map((r) => ({ table: 'payments', action: 'SOFT_DELETE', id: r.id }))
+  ];
+
+  await dbClient.mutate(mutations, role);
 }

@@ -10,13 +10,32 @@ import {
   resolveInvoiceStatus,
   validatePromoForInvoice
 } from '../domain/billing.js';
-import { todayISO } from '../domain/formatters.js';
+import { formatINR, formatShortDate, todayISO } from '../domain/formatters.js';
+import {
+  buildDepositWhatsAppText,
+  buildInvoiceWhatsAppText,
+  buildPaidConfirmationWhatsAppText
+} from '../domain/whatsapp.js';
 import { createOrUpdateTenant } from './stayActions.js';
 
 function assertAdmin(role, actionName) {
   if (role !== 'ADMIN') {
     throw new Error(`RBAC Denied: Only Super Admin can ${actionName}.`);
   }
+}
+
+function buildWhatsAppUrl(phone, message) {
+  const cleanPhone = String(phone || '').replace(/\D/g, '');
+  const targetPhone =
+    cleanPhone.length === 10
+      ? `91${cleanPhone}`
+      : cleanPhone.length >= 11
+      ? cleanPhone
+      : '';
+  const encoded = encodeURIComponent(message || '');
+  return targetPhone
+    ? `https://wa.me/${targetPhone}?text=${encoded}`
+    : `https://wa.me/?text=${encoded}`;
 }
 
 /**
@@ -40,6 +59,7 @@ export async function createAdvanceBooking({
   advanceTokenAmount = 0,
   advancePaymentMode = 'UPI',
   advanceReference = '',
+  screenshotData = '',
   billingCycleDay = 1,
   notes = '',
   activeStay = null,
@@ -78,6 +98,7 @@ export async function createAdvanceBooking({
       ? 'DAILY'
       : 'MONTHLY'
     : 'RESERVED';
+  const paidOn = todayISO();
 
   const mutations = [
     {
@@ -129,7 +150,9 @@ export async function createAdvanceBooking({
         amount: token,
         payment_mode: advancePaymentMode,
         transaction_ref: advanceReference,
-        payment_date: todayISO(),
+        payment_date: paidOn,
+        paid_on: paidOn,
+        screenshot_data: screenshotData,
         recorded_by_role: role,
         notes: 'Advance booking token'
       }
@@ -164,9 +187,10 @@ export async function cancelAdvanceBooking({ role, booking, hasActiveStay = fals
 }
 
 /**
- * Records a partial or full payment against an invoice and returns the updated totals/status.
+ * Records a partial or full payment against an invoice and returns explicit WhatsApp receipt data.
+ * Never calls window.open directly; UI renders a one-tap "Send WhatsApp" button.
  * @param {object} params
- * @returns {Promise<{newPaid: number, newStatus: string, netPayable: number}>}
+ * @returns {Promise<{newPaid: number, newStatus: string, netPayable: number, receiptText: string, whatsappUrl: string}>}
  */
 export async function logInvoicePayment({
   role,
@@ -175,7 +199,10 @@ export async function logInvoicePayment({
   amount,
   paymentMode,
   transactionRef = '',
+  screenshotData = '',
   paymentDate = todayISO(),
+  paidOn = null,
+  pgName = 'White Palace Executive Ladies PG',
   notes = ''
 }) {
   const payAmt = Number(amount || 0);
@@ -183,6 +210,7 @@ export async function logInvoicePayment({
     throw new Error('Payment amount must be greater than ₹0.');
   }
 
+  const effectivePaidOn = paidOn || paymentDate || todayISO();
   const newPaid = Number(invoice.amount_paid || 0) + payAmt;
   const newStatus = resolveInvoiceStatus({
     netPayable: invoice.net_payable,
@@ -216,6 +244,8 @@ export async function logInvoicePayment({
           payment_mode: paymentMode,
           transaction_ref: transactionRef,
           payment_date: paymentDate,
+          paid_on: effectivePaidOn,
+          screenshot_data: screenshotData,
           recorded_by_role: role,
           notes
         }
@@ -224,13 +254,49 @@ export async function logInvoicePayment({
     role
   );
 
-  return { newPaid, newStatus, netPayable: Number(invoice.net_payable || 0) };
+  const updatedInvoice = { ...invoice, amount_paid: newPaid, status: newStatus };
+  const periodLabel = `${formatShortDate(invoice.period_start)} – ${formatShortDate(
+    invoice.period_end
+  )}`;
+
+  const receiptText =
+    newStatus === 'PAID'
+      ? buildPaidConfirmationWhatsAppText({
+          pgName,
+          tenantName: invoice.tenant_name,
+          amountPaid: payAmt,
+          roomNo: invoice.unit_number || invoice.unit_name,
+          bedLabel: invoice.bed_label,
+          periodLabel,
+          invoiceId: invoice.id
+        })
+      : buildInvoiceWhatsAppText({
+          pgName,
+          tenantName: invoice.tenant_name,
+          roomLabel: invoice.unit_name,
+          bedLabel: invoice.bed_label,
+          invoice: updatedInvoice,
+          recentPayment: {
+            amount: payAmt,
+            payment_mode: paymentMode,
+            payment_date: effectivePaidOn,
+            transaction_ref: transactionRef
+          }
+        });
+
+  return {
+    newPaid,
+    newStatus,
+    netPayable: Number(invoice.net_payable || 0),
+    receiptText,
+    whatsappUrl: buildWhatsAppUrl(invoice.tenant_phone, receiptText)
+  };
 }
 
 /**
- * Records an incoming security or key deposit payment.
+ * Records an incoming security or key deposit payment and returns updated deposit balance + WhatsApp receipt.
  * @param {object} params
- * @returns {Promise<void>}
+ * @returns {Promise<{newPaid: number, depositBalance: number, receiptText: string, whatsappUrl: string}>}
  */
 export async function logDepositPayment({
   role,
@@ -238,7 +304,10 @@ export async function logDepositPayment({
   amount,
   paymentMode,
   transactionRef = '',
+  screenshotData = '',
   paymentDate = todayISO(),
+  paidOn = null,
+  pgName = 'White Palace Executive Ladies PG',
   notes = ''
 }) {
   const payAmt = Number(amount || 0);
@@ -246,13 +315,23 @@ export async function logDepositPayment({
     throw new Error('Deposit amount must be greater than ₹0.');
   }
 
+  const effectivePaidOn = paidOn || paymentDate || todayISO();
+  const newPaid = Number(deposit.paid_amount || 0) + payAmt;
+  const depositBalance = Math.max(0, Number(deposit.expected_amount || 0) - newPaid);
+
   await dbClient.mutate(
     [
       {
         table: 'deposits',
         action: 'UPDATE',
         id: deposit.id,
-        patch: { paid_amount: Number(deposit.paid_amount || 0) + payAmt }
+        patch: {
+          paid_amount: newPaid,
+          notes:
+            depositBalance > 0
+              ? `Deposit Pending: ${formatINR(depositBalance)}`
+              : 'Deposit Paid in Full'
+        }
       },
       {
         table: 'payments',
@@ -269,6 +348,8 @@ export async function logDepositPayment({
           payment_mode: paymentMode,
           transaction_ref: transactionRef,
           payment_date: paymentDate,
+          paid_on: effectivePaidOn,
+          screenshot_data: screenshotData,
           recorded_by_role: role,
           notes
         }
@@ -276,12 +357,28 @@ export async function logDepositPayment({
     ],
     role
   );
+
+  const updatedDeposit = { ...deposit, paid_amount: newPaid };
+  const receiptText = buildDepositWhatsAppText({
+    pgName,
+    tenantName: deposit.tenant_name,
+    roomLabel: deposit.unit_name,
+    bedLabel: deposit.bed_label,
+    deposit: updatedDeposit
+  });
+
+  return {
+    newPaid,
+    depositBalance,
+    receiptText,
+    whatsappUrl: buildWhatsAppUrl(deposit.tenant_phone, receiptText)
+  };
 }
 
 /**
- * Admin-only: Approves deductions and issues a Security Deposit refund.
+ * Admin-only: Approves deductions, issues a Security Deposit refund, and returns WhatsApp receipt metadata.
  * @param {object} params
- * @returns {Promise<void>}
+ * @returns {Promise<{refundAmt: number, receiptText: string, whatsappUrl: string}>}
  */
 export async function approveAndRefundDeposit({
   role,
@@ -291,11 +388,14 @@ export async function approveAndRefundDeposit({
   refundedAmount,
   refundMode = 'UPI',
   refundReference = '',
-  refundDate = todayISO()
+  refundDate = todayISO(),
+  pgName = 'White Palace Executive Ladies PG'
 }) {
   assertAdmin(role, 'approve or issue deposit refunds');
 
   const refundAmt = Math.max(0, Number(refundedAmount || 0));
+  const refundStatus = refundAmt > 0 ? 'REFUNDED' : 'FORFEITED';
+
   const mutations = [
     {
       table: 'deposits',
@@ -305,7 +405,7 @@ export async function approveAndRefundDeposit({
         deduction_amount: Number(deductionAmount || 0),
         deduction_reason: deductionReason,
         refunded_amount: refundAmt,
-        refund_status: refundAmt > 0 ? 'REFUNDED' : 'FORFEITED',
+        refund_status: refundStatus,
         refund_approved_by_admin: 1,
         refund_date: refundDate,
         refund_mode: refundMode,
@@ -330,6 +430,8 @@ export async function approveAndRefundDeposit({
         payment_mode: refundMode,
         transaction_ref: refundReference,
         payment_date: refundDate,
+        paid_on: refundDate,
+        screenshot_data: '',
         recorded_by_role: role,
         notes: deductionReason ? `Deposit refund (${deductionReason})` : 'Deposit refund'
       }
@@ -337,6 +439,28 @@ export async function approveAndRefundDeposit({
   }
 
   await dbClient.mutate(mutations, role);
+
+  const receiptText = buildDepositWhatsAppText({
+    pgName,
+    tenantName: deposit.tenant_name,
+    roomLabel: deposit.unit_name,
+    bedLabel: deposit.bed_label,
+    deposit: {
+      ...deposit,
+      deduction_amount: Number(deductionAmount || 0),
+      deduction_reason: deductionReason,
+      refunded_amount: refundAmt,
+      refund_status: refundStatus,
+      refund_date: refundDate,
+      refund_mode: refundMode
+    }
+  });
+
+  return {
+    refundAmt,
+    receiptText,
+    whatsappUrl: buildWhatsAppUrl(deposit.tenant_phone, receiptText)
+  };
 }
 
 /**
@@ -541,7 +665,15 @@ export async function deleteUnitAdmin({ role, unit, activeStays, reservedBooking
   if (reservedBookings.length > 0) {
     throw new Error('Cannot delete room: one or more beds have active Advance Bookings.');
   }
-  await dbClient.mutate([{ table: 'units', action: 'SOFT_DELETE', id: unit.id }], role);
+  const unitBeds = await dbClient.query(
+    'SELECT id FROM beds WHERE unit_id = ? AND deleted_at IS NULL',
+    [unit.id]
+  );
+  const mutations = [
+    { table: 'units', action: 'SOFT_DELETE', id: unit.id },
+    ...unitBeds.map((b) => ({ table: 'beds', action: 'SOFT_DELETE', id: b.id }))
+  ];
+  await dbClient.mutate(mutations, role);
 }
 
 /**

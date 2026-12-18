@@ -3,8 +3,9 @@ import { BedDouble, CalendarClock, Clock, Settings2, Sun, User } from 'lucide-re
 import { formatINR, formatShortDate } from '../domain/formatters.js';
 
 /**
- * Color-coded rentable room card showing sharing mode, occupancy badge,
- * per-bed tariff, and interactive bed slots (Vacant / Monthly / Daily / Grace Period / Reserved).
+ * Color-coded rentable room card showing active sharing mode + physical max capacity
+ * (e.g., "Single Share (Cap: 4)" or "2-Share (Cap: 4)"), occupancy counts strictly
+ * over is_active = 1 beds, per-bed tariff, and interactive bed slots.
  * @param {object} props
  */
 export function RoomCard({
@@ -22,6 +23,14 @@ export function RoomCard({
     (b) => bedStatusById[b.id]?.occupancyType === 'DAILY'
   ).length;
 
+  const activeSharing = Number(unit.active_sharing || unit.sharing_capacity || activeBeds.length || 2);
+  const maxCapacity = Number(unit.max_capacity || Math.max(beds.length, activeSharing, 2));
+
+  const sharingLabel =
+    activeSharing === 1
+      ? `Single Share (Cap: ${maxCapacity})`
+      : `${activeSharing}-Share (Cap: ${maxCapacity})`;
+
   const badge =
     occupiedCount === 0
       ? { label: 'Vacant', cls: 'bg-emerald-100 text-emerald-800' }
@@ -30,13 +39,13 @@ export function RoomCard({
       : { label: 'Partial', cls: 'bg-amber-100 text-amber-800' };
 
   const tierRent =
-    unit.sharing_capacity === 1
+    activeSharing === 1
       ? unit.rent_1_sharing
-      : unit.sharing_capacity === 3
+      : activeSharing === 2
+      ? unit.rent_2_sharing
+      : activeSharing === 3
       ? unit.rent_3_sharing
-      : unit.sharing_capacity === 4
-      ? unit.rent_4_sharing
-      : unit.rent_2_sharing;
+      : unit.rent_4_sharing;
 
   return (
     <div className="pg-card">
@@ -44,10 +53,10 @@ export function RoomCard({
         <div className="flex flex-wrap items-center gap-1.5">
           <h3 className="text-sm font-extrabold text-slate-900">{unit.name}</h3>
           <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-700">
-            {unit.sharing_capacity}-Sharing
+            {sharingLabel}
           </span>
           <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${badge.cls}`}>
-            {badge.label}
+            {badge.label} ({occupiedCount}/{activeBeds.length})
           </span>
           {dailyCount > 0 && (
             <span className="inline-flex items-center gap-0.5 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-800">
@@ -63,7 +72,7 @@ export function RoomCard({
               type="button"
               onClick={() => onEditUnit(unit)}
               className="tap-target flex items-center justify-center rounded-xl border border-slate-200 bg-slate-50 px-2 text-slate-600"
-              title="Configure Room Number, Sharing & Rates"
+              title="Configure Room Capacity, Sharing & Rates"
             >
               <Settings2 className="h-4 w-4" />
             </button>

@@ -1,15 +1,13 @@
 import React, { useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { ModalSheet } from './ModalSheet.jsx';
-import {
-  deleteUnitAdmin,
-  updateRoomSharingAndRates,
-  updateUtilityUnit
-} from '../services/ledgerActions.js';
+import { updateRoomCapacityAndSharing } from '../services/roomActions.js';
+import { deleteUnitAdmin, updateUtilityUnit } from '../services/ledgerActions.js';
 
 /**
- * Admin-only modal to flexibly configure room number (1/2/3-digit or alphanumeric),
- * display name, floor sort order, sharing capacity (1–4), rent tiers, or remove an empty room.
+ * Admin-only modal to configure Physical Room Capacity (max_capacity: 1–6),
+ * Dynamic Sharing Mode (active_sharing: 1..max_capacity), room number/order,
+ * per-bed monthly rent, or remove an empty room.
  * @param {object} props
  */
 export function EditRoomSharingModal({
@@ -20,14 +18,37 @@ export function EditRoomSharingModal({
   role,
   onClose
 }) {
+  const initialMaxCap = Number(unit.max_capacity || 4);
+  const initialActiveSharing = Math.min(
+    initialMaxCap,
+    Number(unit.active_sharing || unit.sharing_capacity || 2)
+  );
+
+  const getRentForSharing = (shareCount, r1, r2, r3, r4) => {
+    if (shareCount === 1) return r1;
+    if (shareCount === 2) return r2;
+    if (shareCount === 3) return r3;
+    return r4;
+  };
+
   const [unitNumber, setUnitNumber] = useState(unit.unit_number || '');
   const [unitName, setUnitName] = useState(unit.name || '');
   const [sortOrder, setSortOrder] = useState(String(unit.sort_order ?? 100));
-  const [capacity, setCapacity] = useState(Number(unit.sharing_capacity || 2));
+  const [maxCapacity, setMaxCapacity] = useState(initialMaxCap);
+  const [activeSharing, setActiveSharing] = useState(initialActiveSharing);
   const [rent1, setRent1] = useState(Number(unit.rent_1_sharing));
   const [rent2, setRent2] = useState(Number(unit.rent_2_sharing));
   const [rent3, setRent3] = useState(Number(unit.rent_3_sharing));
   const [rent4, setRent4] = useState(Number(unit.rent_4_sharing));
+  const [perBedRent, setPerBedRent] = useState(
+    getRentForSharing(
+      initialActiveSharing,
+      Number(unit.rent_1_sharing),
+      Number(unit.rent_2_sharing),
+      Number(unit.rent_3_sharing),
+      Number(unit.rent_4_sharing)
+    )
+  );
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -39,21 +60,33 @@ export function EditRoomSharingModal({
     }
   };
 
+  const handleMaxCapacityChange = (newMax) => {
+    setMaxCapacity(newMax);
+    if (activeSharing > newMax) {
+      setActiveSharing(newMax);
+      setPerBedRent(getRentForSharing(newMax, rent1, rent2, rent3, rent4));
+    }
+  };
+
+  const handleActiveSharingChange = (newShare) => {
+    setActiveSharing(newShare);
+    setPerBedRent(getRentForSharing(newShare, rent1, rent2, rent3, rent4));
+  };
+
   const handleSave = async (e) => {
     e.preventDefault();
     setError('');
     setBusy(true);
     try {
-      await updateRoomSharingAndRates({
+      await updateRoomCapacityAndSharing({
         role,
-        unit,
-        beds,
-        activeStays,
-        reservedBookings,
+        unitId: unit.id,
+        maxCapacity,
+        activeSharing,
+        defaultMonthlyRent: Number(perBedRent),
         unitNumber,
         unitName,
         sortOrder: Number(sortOrder || 100),
-        newCapacity: capacity,
         rent1,
         rent2,
         rent3,
@@ -85,7 +118,7 @@ export function EditRoomSharingModal({
       open
       onClose={onClose}
       title={`Configure ${unit.name}`}
-      subtitle="Admin: Flexible Room Number, Order, Sharing & Tiers"
+      subtitle="Admin: Physical Capacity, Active Sharing & Per-Bed Rent"
     >
       <form onSubmit={handleSave} className="space-y-4">
         <div className="grid grid-cols-4 gap-2">
@@ -122,32 +155,70 @@ export function EditRoomSharingModal({
           </div>
         </div>
 
+        {/* Physical Room Capacity (1-6) */}
         <div>
-          <label className="pg-label">Active Sharing Capacity</label>
-          <div className="grid grid-cols-4 gap-2">
-            {[1, 2, 3, 4].map((cap) => (
+          <label className="pg-label">Physical Room Capacity (Max Beds)</label>
+          <div className="grid grid-cols-6 gap-1.5">
+            {[1, 2, 3, 4, 5, 6].map((cap) => (
               <button
                 key={cap}
                 type="button"
-                onClick={() => setCapacity(cap)}
+                onClick={() => handleMaxCapacityChange(cap)}
                 className={`tap-target rounded-xl border text-xs font-extrabold ${
-                  capacity === cap
-                    ? 'border-teal-700 bg-teal-700 text-white'
+                  maxCapacity === cap
+                    ? 'border-slate-900 bg-slate-900 text-white'
                     : 'border-slate-300 bg-white text-slate-700'
                 }`}
               >
-                {cap}-Share
+                {cap}
               </button>
             ))}
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5">
+        {/* Active Sharing Mode (1..maxCapacity) */}
+        <div>
+          <label className="pg-label">
+            Current Sharing Mode (1 to {maxCapacity} beds active)
+          </label>
+          <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+            {Array.from({ length: maxCapacity }, (_, i) => i + 1).map((share) => (
+              <button
+                key={share}
+                type="button"
+                onClick={() => handleActiveSharingChange(share)}
+                className={`tap-target rounded-xl border text-xs font-extrabold ${
+                  activeSharing === share
+                    ? 'border-teal-700 bg-teal-700 text-white'
+                    : 'border-slate-300 bg-white text-slate-700'
+                }`}
+              >
+                {share === 1 ? 'Single' : `${share}-Share`}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <label className="pg-label">
+            Per-Bed Monthly Rent for {activeSharing === 1 ? 'Single Share' : `${activeSharing}-Share`} (₹)
+          </label>
+          <input
+            type="number"
+            min="0"
+            value={perBedRent}
+            onChange={(e) => setPerBedRent(e.target.value)}
+            className="pg-input font-bold"
+            required
+          />
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3">
           {[
-            ['1-Sharing (₹)', rent1, setRent1],
-            ['2-Sharing (₹)', rent2, setRent2],
-            ['3-Sharing (₹)', rent3, setRent3],
-            ['4-Sharing (₹)', rent4, setRent4]
+            ['1-Share Tier (₹)', rent1, setRent1],
+            ['2-Share Tier (₹)', rent2, setRent2],
+            ['3-Share Tier (₹)', rent3, setRent3],
+            ['4+ Share Tier (₹)', rent4, setRent4]
           ].map(([label, val, setter]) => (
             <div key={label}>
               <label className="pg-label">{label}</label>
@@ -170,7 +241,7 @@ export function EditRoomSharingModal({
         )}
 
         <button type="submit" disabled={busy} className="pg-btn-primary">
-          {busy ? 'Saving...' : 'Update Room Configuration'}
+          {busy ? 'Saving...' : 'Update Capacity & Sharing'}
         </button>
 
         <button

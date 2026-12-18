@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Edit3, IndianRupee, Share2, ShieldCheck, Trash2 } from 'lucide-react';
-import { formatDateDisplay, formatINR, formatShortDate } from '../domain/formatters.js';
+import { Edit3, Image as ImageIcon, IndianRupee, Share2, ShieldCheck, Trash2 } from 'lucide-react';
+import { formatDateDisplay, formatINR } from '../domain/formatters.js';
 import {
   buildDepositWhatsAppText,
   buildInvoiceWhatsAppText,
@@ -12,6 +12,7 @@ import {
   LogDepositPaymentModal,
   LogInvoicePaymentModal
 } from '../components/PaymentModals.jsx';
+import { ModalSheet } from '../components/ModalSheet.jsx';
 import { softDeleteRecordAdmin } from '../services/ledgerActions.js';
 
 const INVOICE_BADGE = {
@@ -25,7 +26,8 @@ const INVOICE_BADGE = {
 
 /**
  * Payments, Rent Cycles, Daily Stay Bills, Security Deposits, and Transaction Ledger
- * with Due Soon / Scheduled / Overdue status progression and auto-WhatsApp Paid receipts.
+ * with accurate Partial filtering (paid_amount > 0 && balance > 0), Deposit Pending badges,
+ * Billing Cycle + Paid On dates, UPI screenshot previews, and explicit Send WhatsApp buttons.
  * @param {object} props
  */
 export function PaymentsTab({ data, role }) {
@@ -37,12 +39,44 @@ export function PaymentsTab({ data, role }) {
   const [adjustInvoiceTarget, setAdjustInvoiceTarget] = useState(null);
   const [payDepositTarget, setPayDepositTarget] = useState(null);
   const [refundDepositTarget, setRefundDepositTarget] = useState(null);
+  const [previewProofSrc, setPreviewProofSrc] = useState('');
+
+  const depositByStayId = useMemo(() => {
+    const map = {};
+    for (const dep of data.enrichedDeposits) {
+      map[dep.stay_id] = dep;
+    }
+    return map;
+  }, [data.enrichedDeposits]);
+
+  const invoiceById = useMemo(() => {
+    const map = {};
+    for (const inv of data.enrichedInvoices) {
+      map[inv.id] = inv;
+    }
+    return map;
+  }, [data.enrichedInvoices]);
+
+  const latestPaymentByInvoiceId = useMemo(() => {
+    const map = {};
+    for (const p of data.payments) {
+      if (p.invoice_id && !map[p.invoice_id]) {
+        map[p.invoice_id] = p;
+      }
+    }
+    return map;
+  }, [data.payments]);
 
   const filteredInvoices = useMemo(() => {
     return data.enrichedInvoices.filter((inv) => {
       if (inv.status === 'VOID') return false;
+      const paidAmt = Number(inv.amount_paid || 0);
+      const balanceAmt = Number(inv.balance || 0);
+
       if (statusFilter === 'ALL') return true;
-      if (statusFilter === 'OPEN') return inv.computedStatus !== 'PAID';
+      if (statusFilter === 'OPEN') return balanceAmt > 0;
+      if (statusFilter === 'PARTIAL') return paidAmt > 0 && balanceAmt > 0;
+      if (statusFilter === 'PAID') return balanceAmt <= 0;
       if (statusFilter === 'DUE_SOON') {
         return inv.computedStatus === 'DUE_SOON' || inv.computedStatus === 'DUE_TODAY';
       }
@@ -110,12 +144,18 @@ export function PaymentsTab({ data, role }) {
           ) : (
             <div className="space-y-2.5">
               {filteredInvoices.map((inv) => {
-                const badge = INVOICE_BADGE[inv.computedStatus] || INVOICE_BADGE.SCHEDULED;
+                const isPartial = Number(inv.amount_paid || 0) > 0 && Number(inv.balance || 0) > 0;
+                const displayStatus = isPartial ? 'PARTIAL' : inv.computedStatus;
+                const badge = INVOICE_BADGE[displayStatus] || INVOICE_BADGE.SCHEDULED;
+                const dep = depositByStayId[inv.stay_id];
+                const depositPending = dep ? Number(dep.balance || 0) : 0;
+                const latestPay = latestPaymentByInvoiceId[inv.id];
+
                 return (
                   <div key={inv.id} className="pg-card space-y-2">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <h3 className="truncate text-sm font-bold text-slate-900">
                             {inv.tenant_name}
                           </h3>
@@ -124,12 +164,27 @@ export function PaymentsTab({ data, role }) {
                           >
                             {badge.label}
                           </span>
+                          {depositPending > 0 && (
+                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                              Deposit Pending: {formatINR(depositPending)}
+                            </span>
+                          )}
                         </div>
-                        <p className="text-xs text-slate-600">
-                          {inv.unit_name} ({inv.bed_label}) •{' '}
-                          {formatDateDisplay(inv.period_start)} – {formatDateDisplay(inv.period_end)}{' '}
-                          • {inv.total_days}d
+                        <p className="mt-0.5 text-xs text-slate-600">
+                          {inv.unit_name} ({inv.bed_label})
                         </p>
+                        <p className="text-[11px] font-medium text-slate-700">
+                          <strong>Billing Cycle:</strong> {formatDateDisplay(inv.period_start)} –{' '}
+                          {formatDateDisplay(inv.period_end)} ({inv.total_days}d)
+                        </p>
+                        {latestPay && (
+                          <p className="text-[11px] font-medium text-emerald-800">
+                            <strong>Paid On:</strong>{' '}
+                            {formatDateDisplay(latestPay.paid_on || latestPay.payment_date)} (
+                            {latestPay.payment_mode}
+                            {latestPay.transaction_ref ? ` • UTR ${latestPay.transaction_ref}` : ''})
+                          </p>
+                        )}
                       </div>
                       <div className="text-right">
                         <p className="text-sm font-extrabold text-slate-900">
@@ -183,6 +238,15 @@ export function PaymentsTab({ data, role }) {
                           <Edit3 className="h-3.5 w-3.5" /> Adjust
                         </button>
                       )}
+                      {latestPay?.screenshot_data && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewProofSrc(latestPay.screenshot_data)}
+                          className="pg-btn-secondary text-slate-700"
+                        >
+                          <ImageIcon className="h-3.5 w-3.5" /> Proof
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() =>
@@ -193,13 +257,15 @@ export function PaymentsTab({ data, role }) {
                               tenantName: inv.tenant_name,
                               roomLabel: inv.unit_name,
                               bedLabel: inv.bed_label,
-                              invoice: inv
+                              invoice: inv,
+                              deposit: dep,
+                              recentPayment: latestPay
                             })
                           })
                         }
                         className="pg-btn-secondary border-emerald-200 text-emerald-700"
                       >
-                        <Share2 className="h-3.5 w-3.5" /> WhatsApp
+                        <Share2 className="h-3.5 w-3.5" /> Send WhatsApp Receipt
                       </button>
                     </div>
                   </div>
@@ -221,12 +287,17 @@ export function PaymentsTab({ data, role }) {
               <div key={dep.id} className="pg-card space-y-2">
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <p className="text-sm font-bold text-slate-900">
-                      {dep.tenant_name}
-                      <span className="ml-1.5 rounded-full bg-slate-100 px-2 py-0.5 text-[10px]">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="text-sm font-bold text-slate-900">{dep.tenant_name}</p>
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-700">
                         {dep.refund_status}
                       </span>
-                    </p>
+                      {dep.balance > 0 && (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                          Deposit Pending: {formatINR(dep.balance)}
+                        </span>
+                      )}
+                    </div>
                     <p className="text-xs text-slate-500">
                       {dep.unit_name} ({dep.bed_label}) •{' '}
                       {dep.deposit_type === 'DAILY_KEY_DEPOSIT'
@@ -286,7 +357,7 @@ export function PaymentsTab({ data, role }) {
                     }
                     className="pg-btn-secondary border-emerald-200 text-emerald-700"
                   >
-                    <Share2 className="h-3.5 w-3.5" /> WhatsApp
+                    <Share2 className="h-3.5 w-3.5" /> Send WhatsApp Receipt
                   </button>
                 </div>
               </div>
@@ -304,23 +375,41 @@ export function PaymentsTab({ data, role }) {
           ) : (
             data.payments.map((p) => {
               const tenant = data.tenantById[p.tenant_id];
+              const linkedInv = p.invoice_id ? invoiceById[p.invoice_id] : null;
               const isRefund = p.payment_category === 'DEPOSIT_REFUND';
               return (
                 <div
                   key={p.id}
                   className="pg-card flex items-center justify-between gap-2 py-2.5 text-xs"
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 space-y-0.5">
                     <p className="truncate font-bold text-slate-900">
                       {tenant?.full_name || 'Resident'} •{' '}
                       <span className="font-semibold text-slate-600">{p.payment_category}</span>
                     </p>
+                    {linkedInv && (
+                      <p className="text-[11px] text-slate-600">
+                        <strong>Billing Cycle:</strong> {formatDateDisplay(linkedInv.period_start)}{' '}
+                        – {formatDateDisplay(linkedInv.period_end)}
+                      </p>
+                    )}
                     <p className="text-[11px] text-slate-500">
-                      {formatShortDate(p.payment_date)} • {p.payment_mode}
-                      {p.transaction_ref ? ` • Ref: ${p.transaction_ref}` : ''}
+                      <strong>Paid On:</strong> {formatDateDisplay(p.paid_on || p.payment_date)} (
+                      {p.payment_mode}
+                      {p.transaction_ref ? ` • UTR ${p.transaction_ref}` : ''})
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {p.screenshot_data && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewProofSrc(p.screenshot_data)}
+                        className="tap-target flex items-center justify-center rounded-lg border border-slate-200 px-2 text-slate-600"
+                        title="View UPI Screenshot"
+                      >
+                        <ImageIcon className="h-4 w-4" />
+                      </button>
+                    )}
                     <span
                       className={`text-sm font-extrabold ${
                         isRefund ? 'text-rose-700' : 'text-emerald-700'
@@ -370,6 +459,7 @@ export function PaymentsTab({ data, role }) {
         <LogDepositPaymentModal
           deposit={payDepositTarget}
           role={role}
+          settingsMap={data.settingsMap}
           onClose={() => setPayDepositTarget(null)}
         />
       )}
@@ -378,8 +468,23 @@ export function PaymentsTab({ data, role }) {
         <AdminDepositRefundModal
           deposit={refundDepositTarget}
           role={role}
+          settingsMap={data.settingsMap}
           onClose={() => setRefundDepositTarget(null)}
         />
+      )}
+
+      {previewProofSrc && (
+        <ModalSheet
+          open
+          onClose={() => setPreviewProofSrc('')}
+          title="UPI Payment Screenshot"
+        >
+          <img
+            src={previewProofSrc}
+            alt="UPI Payment Proof"
+            className="w-full rounded-xl border border-slate-200 object-contain"
+          />
+        </ModalSheet>
       )}
     </div>
   );

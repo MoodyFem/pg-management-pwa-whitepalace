@@ -6,9 +6,18 @@ import { cancelAdvanceBooking } from '../services/ledgerActions.js';
 import { CheckInModal } from '../components/CheckInModal.jsx';
 import { ModalSheet } from '../components/ModalSheet.jsx';
 
+function formatRoomAndBed(unit, bed, fallbackUnit = '', fallbackBed = '') {
+  const rawUnit = unit?.name || fallbackUnit || (unit?.unit_number ? `Room ${unit.unit_number}` : 'Room');
+  const roomLabel = /^room\b/i.test(rawUnit) ? rawUnit : `Room ${rawUnit}`;
+  const rawBed = bed?.bed_label || fallbackBed || 'Bed';
+  const bedLabel = /^bed\b/i.test(rawBed) ? rawBed : `Bed ${rawBed}`;
+  return `${roomLabel} • ${bedLabel}`;
+}
+
 /**
  * Unified Bookings & Stays hub showing Active Check-ins (Monthly/Daily),
- * Reserved Advance Bookings, Converted, and Cancelled records with live counts.
+ * Reserved Advance Bookings, Converted, and Cancelled records with accurate
+ * Room <unit> • Bed <label> display and explicit deposit balance handling.
  * @param {object} props
  */
 export function BookingsTab({ data, role }) {
@@ -86,7 +95,7 @@ export function BookingsTab({ data, role }) {
       const bk = convertTarget;
       const token = Number(bk.advance_token_amount || 0);
       const settings = data.settingsMap || {};
-      const bs = data.bedStatusById[bk.bed.id];
+      const bs = data.bedStatusById[bk.bed_id];
 
       if (bk.booking_type === 'DAILY') {
         await allocateDailyStay({
@@ -106,6 +115,7 @@ export function BookingsTab({ data, role }) {
           paymentMode: bk.advance_payment_mode || 'UPI',
           transactionRef: bk.advance_reference || '',
           bookingId: bk.id,
+          pgName: settings.pg_name || 'White Palace Executive Ladies PG',
           activeStay: bs?.activeStay,
           reservedBookings: bs?.reservedBookings || []
         });
@@ -126,6 +136,7 @@ export function BookingsTab({ data, role }) {
           transactionRef: bk.advance_reference || '',
           divisorMode: settings.prorata_divisor_mode || 'STANDARD_30',
           bookingId: bk.id,
+          pgName: settings.pg_name || 'White Palace Executive Ladies PG',
           activeStay: bs?.activeStay,
           reservedBookings: bs?.reservedBookings || []
         });
@@ -202,9 +213,8 @@ export function BookingsTab({ data, role }) {
                       </span>
                     )}
                   </div>
-                  <p className="text-xs text-slate-600">
-                    {st.unit?.name} • {st.bed?.bed_label} • In{' '}
-                    {formatDateDisplay(st.check_in_date)}
+                  <p className="text-xs font-medium text-slate-700">
+                    {formatRoomAndBed(st.unit, st.bed)} • In {formatDateDisplay(st.check_in_date)}
                     {st.stay_type === 'DAILY' && st.expected_checkout_date
                       ? ` → Out ${formatDateDisplay(st.expected_checkout_date)}`
                       : ''}
@@ -240,8 +250,8 @@ export function BookingsTab({ data, role }) {
                       {bk.booking_type}
                     </span>
                   </p>
-                  <p className="text-xs text-slate-600">
-                    {bk.unit?.name} • {bk.bed?.bed_label} • Check-in{' '}
+                  <p className="text-xs font-medium text-slate-700">
+                    {formatRoomAndBed(bk.unit, bk.bed)} • Check-in{' '}
                     {formatDateDisplay(bk.expected_checkin_date)}
                   </p>
                   {bk.tenant?.phone && (
@@ -311,9 +321,7 @@ export function BookingsTab({ data, role }) {
               className="tap-target flex w-full items-center justify-between rounded-xl border border-slate-200 px-3 py-2 text-left text-xs hover:bg-slate-50"
             >
               <div>
-                <p className="font-bold text-slate-900">
-                  {unit.name} • {bed.bed_label}
-                </p>
+                <p className="font-bold text-slate-900">{formatRoomAndBed(unit, bed)}</p>
                 <p className="text-[11px] text-slate-500">
                   {bedStatus?.occupied
                     ? `Occupied (${bedStatus.activeStay.tenant_name})`
@@ -346,7 +354,10 @@ export function BookingsTab({ data, role }) {
           open
           onClose={() => setConvertTarget(null)}
           title="Convert Advance Booking"
-          subtitle={`${convertTarget.tenant?.full_name} • ${convertTarget.unit?.name}`}
+          subtitle={`${convertTarget.tenant?.full_name} • ${formatRoomAndBed(
+            convertTarget.unit,
+            convertTarget.bed
+          )}`}
         >
           <div className="space-y-3 text-xs">
             <p>
@@ -373,6 +384,12 @@ export function BookingsTab({ data, role }) {
                     </button>
                   ))}
                 </div>
+                {creditTarget === 'RENT' && Number(convertTarget.agreed_deposit || 0) > 0 && (
+                  <p className="mt-2 font-semibold text-amber-800">
+                    Deposit Pending: {formatINR(convertTarget.agreed_deposit)} will remain tracked
+                    until paid.
+                  </p>
+                )}
               </div>
             )}
             {error && (

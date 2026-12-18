@@ -5,10 +5,8 @@ import { syncEngine } from '../sync/syncEngine.js';
 
 /**
  * PIN-based Role Switcher modal (Super Admin vs Staff) and live WebSocket device presence list.
+ * Exposes zero default PIN hints so Staff mode remains secure.
  * @param {object} props
- * @param {boolean} props.open
- * @param {Function} props.onClose
- * @param {object} props.syncState
  */
 export function PinSwitchModal({ open, onClose, syncState }) {
   const [pin, setPin] = useState('');
@@ -41,13 +39,12 @@ export function PinSwitchModal({ open, onClose, syncState }) {
     >
       <div className="space-y-4">
         <p className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
-          Default PINs: Staff <code className="rounded bg-white px-1 font-mono">1234</code> • Admin{' '}
-          <code className="rounded bg-white px-1 font-mono">9999</code> (Max 1 Admin + 4 Staff online)
+          Enter your assigned Manager or Admin passcode to switch roles on this device.
         </p>
 
         <form onSubmit={handleSubmit} className="space-y-3">
           <div>
-            <label className="pg-label">Enter Passcode PIN</label>
+            <label className="pg-label">Passcode PIN</label>
             <div className="relative">
               <Lock className="absolute left-3 top-3.5 h-4 w-4 text-slate-400" />
               <input

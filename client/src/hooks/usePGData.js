@@ -190,44 +190,52 @@ export function usePGData() {
       });
     }
 
-    const enrichedInvoices = raw.invoices.map((inv) => {
-      const stay = stayById[inv.stay_id];
-      const balance = Math.max(0, Number(inv.net_payable) - Number(inv.amount_paid));
-      const computedStatus = resolveInvoiceStatus({
-        netPayable: inv.net_payable,
-        amountPaid: inv.amount_paid,
-        dueDate: inv.due_date,
-        graceUntilDate: stay?.grace_until_date || null,
-        today
+    const enrichedInvoices = raw.invoices
+      .filter((inv) => !inv.stay_id || Boolean(stayById[inv.stay_id]))
+      .map((inv) => {
+        const stay = stayById[inv.stay_id];
+        const balance = Math.max(0, Number(inv.net_payable) - Number(inv.amount_paid));
+        const computedStatus = resolveInvoiceStatus({
+          netPayable: inv.net_payable,
+          amountPaid: inv.amount_paid,
+          dueDate: inv.due_date,
+          graceUntilDate: stay?.grace_until_date || null,
+          today
+        });
+
+        return {
+          ...inv,
+          computedStatus,
+          balance,
+          tenant_name: tenantById[inv.tenant_id]?.full_name || 'Resident',
+          tenant_phone: tenantById[inv.tenant_id]?.phone || '',
+          unit_name: unitById[inv.unit_id]?.name || '',
+          unit_number: unitById[inv.unit_id]?.unit_number || '',
+          bed_label: bedById[inv.bed_id]?.bed_label || ''
+        };
       });
 
-      return {
-        ...inv,
-        computedStatus,
-        balance,
-        tenant_name: tenantById[inv.tenant_id]?.full_name || 'Resident',
-        tenant_phone: tenantById[inv.tenant_id]?.phone || '',
-        unit_name: unitById[inv.unit_id]?.name || '',
-        unit_number: unitById[inv.unit_id]?.unit_number || '',
-        bed_label: bedById[inv.bed_id]?.bed_label || ''
-      };
-    });
+    const enrichedDeposits = raw.deposits
+      .filter((dep) => !dep.stay_id || Boolean(stayById[dep.stay_id]))
+      .map((dep) => {
+        const stay = stayById[dep.stay_id];
+        return {
+          ...dep,
+          tenant_name: tenantById[dep.tenant_id]?.full_name || 'Resident',
+          tenant_phone: tenantById[dep.tenant_id]?.phone || '',
+          unit_name: stay ? unitById[stay.unit_id]?.name || '' : '',
+          bed_label: stay ? bedById[stay.bed_id]?.bed_label || '' : '',
+          balance: Math.max(0, Number(dep.expected_amount) - Number(dep.paid_amount))
+        };
+      });
 
-    const enrichedDeposits = raw.deposits.map((dep) => {
-      const stay = stayById[dep.stay_id];
-      return {
-        ...dep,
-        tenant_name: tenantById[dep.tenant_id]?.full_name || 'Resident',
-        tenant_phone: tenantById[dep.tenant_id]?.phone || '',
-        unit_name: stay ? unitById[stay.unit_id]?.name || '' : '',
-        bed_label: stay ? bedById[stay.bed_id]?.bed_label || '' : '',
-        balance: Math.max(0, Number(dep.expected_amount) - Number(dep.paid_amount))
-      };
-    });
+    const activeBeds = raw.beds.filter(
+      (b) => Number(b.is_active) === 1 && Boolean(unitById[b.unit_id])
+    );
 
-    const activeBeds = raw.beds.filter((b) => Number(b.is_active) === 1);
     return {
       ...raw,
+      payments: raw.payments.filter((p) => !p.stay_id || Boolean(stayById[p.stay_id])),
       bookings: normalizedBookings,
       settingsMap,
       settingsRowsByKey,
